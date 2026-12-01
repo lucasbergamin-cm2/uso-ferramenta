@@ -1,7 +1,5 @@
-"""Painel de Implantação e Onboarding (HDI): Jira + banco → integracao_implantacao.py → Google Sheets → Streamlit."""
+"""Painel de uso da ferramenta: SQL Server -> pipeline_uso.py -> Google Sheets "Base de uso - Mobato" -> Streamlit."""
 import html
-import re
-from datetime import timedelta
 from pathlib import Path
 
 import gspread
@@ -10,12 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-try:  # busca que filtra a cada tecla; sem o pacote, cai no campo padrão (filtra ao dar Enter)
-    from st_keyup import st_keyup
-except ImportError:
-    st_keyup = None
-
-st.set_page_config(page_title="Implantação", page_icon="🚀", layout="wide")
+st.set_page_config(page_title="Uso da ferramenta", page_icon="📊", layout="wide")
 
 # =============================================================================
 # PALETA E CONSTANTES
@@ -25,27 +18,26 @@ AZUL_ESCURO, LIMA_ESCURO = "#056A80", "#8FA30E"
 TINTA, TINTA_SUAVE, ALERTA = "#1E2A32", "#5B6B75", "#C0392B"
 FUSO = "America/Sao_Paulo"
 MESES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
-DIAS_ALERTA = 7  # chamado parado na mesma fila há esse número de dias entra no alerta
 
-# Quadros do Jira (filas do service desk HDI) e os status que compõem cada um
-QUADROS = {
-    "2. Novas implantações": [
-        "Análise de Implantação", "Aguardando Dados do Cliente", "Implantação Sem Contrato", "Cadastro de Parceiro",
-        "Atualizar Dados", "Analisar/Qualificar Dados", "Liberado Jurídico", "Documento Recusado",
-        "Em Assinatura [E]", "Aguardando Termo Assinado", "Pendente", "Pendência Solicitante", "Pendência Cliente",
-        "BackOffice",
-    ],
-    "3. Liberado p/ implantação": [
-        "Fila de Implantação", "Configuração de ambiente", "Validação de Ambiente", "Integração",
-        "Validação Checklist de Implantação", "Implantação Presencial", "Dependência externa", "Pendência DMS",
-    ],
-    "4. Onboarding": ["Fila Onboarding", "Kickoff", "Treinamento", "Hypercare", "Certificação", "Handoff"],
+# Marcas homologadas: só elas entram na aderência. Chave = marca como está no cadastro (maiúsculas).
+# Stellantis sem RAM e Chrysler.
+MONTADORA_HOMOLOGADA = {
+    "HYUNDAI": "Hyundai", "TOYOTA": "Toyota",
+    "FIAT": "Stellantis", "JEEP": "Stellantis", "PEUGEOT": "Stellantis", "CITROEN": "Stellantis",
+    "CITROEN & PEUGEOT": "Stellantis", "LEAPMOTOR": "Stellantis",
+    "RENAULT": "Renault",
+    "JAGUAR": "JLR", "LAND ROVER": "JLR", "JAGUAR & LAND ROVER": "JLR",
+    "NISSAN": "Nissan",
+    "CHEVROLET": "GM", "CADILLAC": "GM",
 }
-COR_QUADRO = {"2. Novas implantações": CIANO, "3. Liberado p/ implantação": AZUL, "4. Onboarding": LIMA_ESCURO}
-QUADRO_DO_STATUS = {s: q for q, lista in QUADROS.items() for s in lista}
-ORDEM_STATUS = [s for lista in QUADROS.values() for s in lista]
-ENCERRADOS = {"Implantação Finalizada", "Implantação Cancelada", "Implantação Não Autorizada", "Fechado Sem Resposta",
-              "Resolvido", "Transferido para o Suporte"}
+NAO_HOMOLOGADA = "Não homologada"
+META_ADERENCIA = 0.5      # aderência abaixo disso entra no alerta
+QUEDA_FORTE = 0.3         # queda de volume a partir disso (mês completo contra o anterior)
+VOLUME_MIN_QUEDA = 20     # só avalia queda de quem tinha pelo menos esse volume no mês anterior
+DIAS_INATIVA = 20         # revenda ativa sem atendimento há esse número de dias
+COLS_COMP = ["QTD_OC", "QTD_OC_APROVADO", "QTD_OC_REPROVADO", "QTD_OC_PENDENTE", "PECA_GERADO", "PECA_APROVADO",
+             "PECA_REPROVADO", "PECA_PENDENTE", "SERVICO_GERADO", "SERVICO_APROVADO", "SERVICO_REPROVADO",
+             "SERVICO_PENDENTE"]
 
 
 def agora() -> pd.Timestamp:
@@ -104,6 +96,26 @@ div[class*="st-key-card_"] {{ background: #fff; border-radius: 12px; padding: 16
 .hm tbody td.rot {{ box-shadow: inset 0 -1px 0 {CINZA}; }}
 .hm tfoot td {{ font-weight: 700; box-shadow: inset 0 2px 0 #D5DEE2 !important; }}
 
+.cal-wrap {{ overflow-x: auto; }}
+.cal {{ display: grid; grid-template-columns: repeat(7, minmax(110px, 1fr)); gap: 5px; min-width: 780px; }}
+.cal-h {{ font-size: 12px; font-weight: 600; color: {TINTA_SUAVE}; text-align: center; padding: 2px 0 4px; }}
+.cal-d {{ background: #fff; border: 1px solid #E3E9ED; border-radius: 8px; min-height: 96px; padding: 4px 5px 6px; }}
+.cal-d.vazio {{ background: transparent; border: 0; }}
+.cal-d.hoje {{ border: 2px solid {AZUL}; }}
+.cal-d.fds {{ background: #F7F9FA; }}
+.cal-n {{ font-size: 12px; font-weight: 600; color: {TINTA_SUAVE}; }}
+.cal-d.hoje .cal-n {{ color: {AZUL}; }}
+.chip {{ display: block; font-size: 11.5px; line-height: 1.35; padding: 2px 6px; margin-top: 3px; border-radius: 5px;
+         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none !important; }}
+.chip.atrasada {{ background: #FADBD8; color: {ALERTA} !important; }}
+.chip.andamento {{ background: #D6EEF3; color: {AZUL_ESCURO} !important; }}
+.chip.proxima {{ background: #EEF6C6; color: #4E5C07 !important; }}
+.chip.agendada {{ background: #EEF1F3; color: {TINTA} !important; }}
+.chip-mais {{ font-size: 11px; color: {TINTA_SUAVE}; margin-top: 3px; }}
+.cal-leg {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: {TINTA_SUAVE}; margin: 4px 0 10px; }}
+.cal-leg span::before {{ content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+                         margin-right: 5px; vertical-align: -1px; background: var(--c); }}
+
 .login {{ max-width: 460px; margin: 8vh auto 0; background: #fff; border-radius: 14px; padding: 28px;
           box-shadow: {SOMBRA}; border-top: 5px solid {AZUL}; }}
 .login h1 {{ font-size: 26px; margin: 0 0 6px; padding: 0; color: {TINTA}; }}
@@ -132,7 +144,7 @@ def para_data(s: pd.Series) -> pd.Series:
 def exigir_acesso() -> None:
     """Login Google + lista de e-mails em secrets ([acessos])."""
     if not st.user.is_logged_in:
-        st.markdown("<div class='login'><h1>Implantação</h1>"
+        st.markdown("<div class='login'><h1>Uso da ferramenta</h1>"
                     "<p>Entre com a sua conta Google da empresa para ver o painel.</p></div>",
                     unsafe_allow_html=True)
         _, meio, _ = st.columns([1, 1, 1])
@@ -148,65 +160,114 @@ def exigir_acesso() -> None:
 # =============================================================================
 # DADOS
 # =============================================================================
-DATAS_IMPL = ["Data Criacao", "Data Onboarding", "Data Resolucao", "Status desde", "Data Ativacao",
-              "Data Primeiro Uso (Jira)", "Data Hypercare", "Entrada Hypercare", "Saida Hypercare",
-              "DATA_IMPLANTACAO", "DATA_PRIMEIRO_ATENDIMENTO", "DATA_ULTIMO_ATENDIMENTO"]
-TEXTO_IMPL = ["Status", "Request Type", "Resumo", "Relator", "Responsável", "UF", "Cidade", "Marca",
-              "Houve retrabalho", "Classificacao retrabalho", "Pesquisa recebida", "Avaliacao 7 dias",
-              "Avaliacao 15 dias", "Avaliacao 30 dias", "Revenda_Banco", "Alerta_Cadastro"]
-NUM_IMPL = ["Dias no status atual", "Total retrabalho", "Nota geral", "Satisfacao portal", "DIAS_IMPLANT_ATE_1O_ATEND",
-            "QTD_ATENDIMENTO_CHECKLIST", "QTD_ATENDIMENTO_CHECKLIST_ACUMULADA", "QTD_ATENDIMENTO_ORCAMENTO",
-            "QTD_ATENDIMENTO_ORCAMENTO_ACUMULADO", "QTD_OS", "QTD_OS_ACUMULADA"]
-TEXTO_SUP = ["Resumo", "Status", "Status categoria", "Prioridade", "Request Type", "Motivo", "Relator",
-             "Responsável", "UF", "Marca", "SLA_1a_Resposta_Violado", "SLA_Resolucao_Violado"]
-NUM_SUP = ["SLA_1a_Resposta_h", "Tempo_1a_Resposta_h", "Tempo_Restante_1a_Resposta_h", "SLA_Resolucao_h",
-           "Tempo_Resolucao_h", "Tempo_Restante_Resolucao_h", "Satisfacao portal"]
+ABAS = ["revendas", "uso_mensal", "passagens_mensal", "complementar_mensal", "entrega_impecavel_mensal",
+        "meses", "modulos"]
 
 
-def tipar(df: pd.DataFrame, datas: list, textos: list, numeros: list) -> pd.DataFrame:
-    for c in datas + textos + numeros:
-        if c not in df.columns:
-            df[c] = "" if c in textos else np.nan
-    for c in datas:
-        df[c] = para_data(df[c])
-    for c in numeros + [c for c in df.columns if c.startswith("Horas em '")]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    for c in textos:
-        df[c] = df[c].fillna("").astype(str).str.strip().replace({"": "Não Informado", "nan": "Não Informado"})
-    return df
-
-
-@st.cache_data(ttl=900, show_spinner="Lendo a planilha de implantação…")
-def carregar() -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
+@st.cache_data(ttl=1800, show_spinner="Lendo a base de uso…")
+def carregar() -> dict:
     gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
     planilha = gc.open_by_key(st.secrets["sheets"]["id"])
-    impl = pd.DataFrame(planilha.sheet1.get_all_records(value_render_option="UNFORMATTED_VALUE"))
-    try:
-        sup = pd.DataFrame(planilha.worksheet("SUPORTE").get_all_records(value_render_option="UNFORMATTED_VALUE"))
-    except gspread.exceptions.WorksheetNotFound:
-        sup = pd.DataFrame(columns=["Chamado", "Data Criacao", "Data Resolucao"])
-    if len(impl) < 50:
-        raise RuntimeError(f"A planilha veio com {len(impl)} linhas; provavelmente está sendo atualizada.")
+    dados = {}
+    for nome in ABAS:
+        try:
+            dados[nome] = pd.DataFrame(planilha.worksheet(nome).get_all_records(value_render_option="UNFORMATTED_VALUE"))
+        except gspread.exceptions.WorksheetNotFound:
+            dados[nome] = pd.DataFrame()
+    if len(dados["revendas"]) < 100 or dados["uso_mensal"].empty:
+        raise RuntimeError("a planilha veio incompleta; provavelmente está sendo atualizada.")
+    return preparar(dados) | {"lido_em": agora()}
 
-    url_jira = st.secrets.get("jira", {}).get("url", "").rstrip("/")
-    link = lambda d: (url_jira + "/browse/" + d["Chamado"].astype(str)) if url_jira else d["Chamado"].astype(str)  # noqa: E731
 
-    impl = tipar(impl, DATAS_IMPL, TEXTO_IMPL, NUM_IMPL)
-    impl = impl[impl["Data Criacao"].notna()].copy()
-    impl["Quadro"] = impl["Status"].map(QUADRO_DO_STATUS).fillna("Outros")
-    impl["Aberto"] = ~impl["Status"].isin(ENCERRADOS)
-    impl["Inicio Hypercare"] = impl["Data Hypercare"].fillna(impl["Entrada Hypercare"])
-    impl["Primeiro uso"] = impl["Data Primeiro Uso (Jira)"].fillna(impl["DATA_PRIMEIRO_ATENDIMENTO"])
-    impl["Revenda"] = impl["Revenda_Banco"].where(impl["Revenda_Banco"] != "Não Informado", impl["Resumo"])
-    impl["Link"] = link(impl)
+def preparar(d: dict) -> dict:
+    rev = d["revendas"].copy()
+    rev["CHAVE"] = rev["CHAVE"].astype(str)
+    for c in ["NOME_FANTASIA", "MARCA", "CIDADE", "UF", "REGIONAL", "GESTOR", "ATIVA", "RAZAO_SOCIAL", "CNPJ"]:
+        rev[c] = rev.get(c, "").fillna("").astype(str).str.strip()
+    rev["MARCA"] = rev["MARCA"].str.upper()
+    rev["MONTADORA"] = rev["MARCA"].map(MONTADORA_HOMOLOGADA).fillna(NAO_HOMOLOGADA)
+    rev["HOMOLOGADA"] = rev["MONTADORA"] != NAO_HOMOLOGADA
+    for c in ["DATA_PRIMEIRO_ATENDIMENTO", "DATA_ULTIMO_ATENDIMENTO"]:
+        rev[c] = para_data(rev[c].replace("", np.nan))
+    rev["DIAS_SEM_USO"] = (agora().normalize() - rev["DATA_ULTIMO_ATENDIMENTO"]).dt.days
+    rev["REVENDA"] = rev["NOME_FANTASIA"].where(rev["NOME_FANTASIA"] != "", rev["RAZAO_SOCIAL"])
 
-    sup = tipar(sup, ["Data Criacao", "Data Resolucao"], TEXTO_SUP, NUM_SUP)
-    sup = sup[sup["Data Criacao"].notna()].copy()
-    sup["Aberto"] = sup["Data Resolucao"].isna() & (sup["Status categoria"] != "Itens concluídos")
-    sup["SLA 1ª resposta OK"] = sup["SLA_1a_Resposta_Violado"].map({"Não": 1.0, "Sim": 0.0})
-    sup["SLA resolução OK"] = sup["SLA_Resolucao_Violado"].map({"Não": 1.0, "Sim": 0.0}).where(~sup["Aberto"])
-    sup["Link"] = link(sup)
-    return impl, sup, agora()
+    for nome in ["uso_mensal", "passagens_mensal", "complementar_mensal", "entrega_impecavel_mensal"]:
+        df = d[nome]
+        if not df.empty:
+            df["CHAVE"], df["MES"] = df["CHAVE"].astype(str), df["MES"].astype(str)
+            for c in df.columns:
+                if c not in ("CHAVE", "MES", "MODULO", "CATEGORIA"):
+                    df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+
+    mods = d["modulos"].sort_values("ORDEM") if not d["modulos"].empty else pd.DataFrame(
+        {"MODULO": [], "CONTA_ADERENCIA": []})
+    modulos_aderencia = mods.loc[mods["CONTA_ADERENCIA"] == "Sim", "MODULO"].tolist()
+    meses = d["meses"].copy()
+    meses["MES"] = meses["MES"].astype(str)
+    meses = meses.sort_values("MES")
+    parciais = set(meses.loc[meses["COMPLETO"] != "Sim", "MES"])
+
+    # Grade revenda × mês (zeros onde não houve uso) com volume, amplitude e passagens
+    uso = d["uso_mensal"]
+    ader = uso[uso["MODULO"].isin(modulos_aderencia)]
+    grade = pd.MultiIndex.from_product([rev["CHAVE"], meses["MES"]], names=["CHAVE", "MES"]).to_frame(index=False)
+    vol5 = ader.groupby(["CHAVE", "MES"])["QTD"].sum().rename("VOLUME_5MOD")
+    amp = ader[ader["QTD"] > 0].groupby(["CHAVE", "MES"])["MODULO"].nunique().rename("AMPLITUDE")
+    vol_total = uso.groupby(["CHAVE", "MES"])["QTD"].sum().rename("VOLUME_TOTAL")
+    rm = grade.join(vol5, on=["CHAVE", "MES"]).join(amp, on=["CHAVE", "MES"]).join(vol_total, on=["CHAVE", "MES"])
+    pas = d["passagens_mensal"]
+    if not pas.empty:
+        rm = rm.merge(pas[["CHAVE", "MES", "PASSAGENS", "OS_DMS", "OS_MOBATO"]], on=["CHAVE", "MES"], how="left")
+    for c in ["VOLUME_5MOD", "AMPLITUDE", "VOLUME_TOTAL", "PASSAGENS", "OS_DMS", "OS_MOBATO"]:
+        rm[c] = rm.get(c, 0)
+        rm[c] = pd.to_numeric(rm[c], errors="coerce").fillna(0)
+    return {"rev": rev, "rm": rm, "uso": uso, "comp": d["complementar_mensal"], "ent": d["entrega_impecavel_mensal"],
+            "meses": meses, "parciais": parciais, "mod_ader": modulos_aderencia,
+            "ordem_mod": mods["MODULO"].tolist()}
+
+
+# =============================================================================
+# CÁLCULOS
+# =============================================================================
+def rotulo(mes: str, parciais: set) -> str:
+    return rotulo_mes(pd.Timestamp(f"{mes}-01")) + ("*" if mes in parciais else "")
+
+
+def reais(v: float) -> str:
+    if pd.isna(v):
+        return "—"
+    return "R$ " + f"{v:,.0f}".replace(",", ".")
+
+
+def aderencia(df: pd.DataFrame) -> float:
+    """Volume dos módulos de aderência ÷ (passagens × nº de módulos), só homologadas com passagem no mês."""
+    base = df[df["HOMOLOGADA"] & (df["PASSAGENS"] > 0)]
+    return razao(base["VOLUME_5MOD"].sum(), base["PASSAGENS"].sum() * N_MOD)
+
+
+def mod_por_passagem(df: pd.DataFrame) -> float:
+    base = df[df["HOMOLOGADA"] & (df["PASSAGENS"] > 0)]
+    return razao(base["VOLUME_5MOD"].sum(), base["PASSAGENS"].sum())
+
+
+def resumo_grupo(g: pd.DataFrame) -> pd.Series:
+    com_uso = g[g["VOLUME_TOTAL"] > 0]
+    return pd.Series({
+        "Revendas": len(g),
+        "Com uso": len(com_uso),
+        "Aderência": aderencia(g) * 100,
+        "Módulos por passagem": mod_por_passagem(g),
+        "Amplitude média": com_uso["AMPLITUDE"].mean(),
+        "Passagens": g["PASSAGENS"].sum(),
+        "Volume 5 módulos": g["VOLUME_5MOD"].sum(),
+        "OS Mobato ÷ DMS": razao(g["OS_MOBATO"].sum(), g["OS_DMS"].sum()) * 100,
+    })
+
+
+def aderencia_revenda(df: pd.DataFrame) -> pd.Series:
+    a = df["VOLUME_5MOD"] / (df["PASSAGENS"] * N_MOD) * 100
+    return a.where(df["HOMOLOGADA"] & (df["PASSAGENS"] > 0))
 
 
 # =============================================================================
@@ -317,7 +378,7 @@ def barras(x, y, cor=AZUL, horizontal=False, fmt="%{y:,.0f}", y_titulo=None, alt
     if horizontal:
         fig.update_yaxes(autorange="reversed", automargin=True)
         maior = max((len(str(r)) for r in x), default=10)
-        fig.update_layout(margin=dict(l=min(320, 7 * maior), r=36))  # rótulos longos à esquerda, valor à direita
+        fig.update_layout(margin=dict(l=min(340, 8 * maior), r=36))  # rótulos longos à esquerda, valor à direita
     return fig
 
 
@@ -341,17 +402,16 @@ def selecao(fig: go.Figure, chave: str, eixo: str = "x") -> list:
 
 
 def lista(df: pd.DataFrame, colunas: list, chave: str, altura: int = 320, extra: dict | None = None) -> None:
-    config = {"Link": COL_LINK, "Data Criacao": COL_CRIADO, **(extra or {})}
-    for c in colunas:
-        if c.startswith("Data") or c in ("Inicio Hypercare", "Primeiro uso", "Status desde"):
-            config.setdefault(c, st.column_config.DateColumn(c, format="DD/MM/YYYY"))
+    config = dict(extra or {})
+    rotulos = {"Início": "Início previsto", "Fim": "Fim previsto"}
+    for c in colunas:  # toda coluna de data aparece como dia/mês/ano, onde quer que a lista seja usada
+        if c in df.columns and pd.api.types.is_datetime64_any_dtype(df[c]):
+            config.setdefault(c, st.column_config.DateColumn(rotulos.get(c, c), format="DD/MM/YYYY"))
     st.dataframe(df[colunas], hide_index=True, height=min(altura, 38 + 35 * max(len(df), 1)), key=chave,
                  column_config=config)
 
 
-COL_LINK = st.column_config.LinkColumn("Chamado", display_text=r"([A-Z]+-\d+)$")
-COL_CRIADO = st.column_config.DateColumn("Criado em", format="DD/MM/YYYY")
-COLS_CARD = ["Link", "Resumo", "Status", "Relator", "UF", "Marca"]
+COL_PCT_BARRA = st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100)
 
 
 # =============================================================================
@@ -359,311 +419,354 @@ COLS_CARD = ["Link", "Resumo", "Status", "Relator", "UF", "Marca"]
 # =============================================================================
 exigir_acesso()
 try:
-    impl_todos, sup_todos, lido_em = carregar()
+    D = carregar()
 except Exception as e:
-    st.error(f"Não foi possível ler a planilha: {e}")
+    st.error(f"Não foi possível ler a base de uso: {e}")
     st.button("Tentar de novo", on_click=carregar.clear)
     st.stop()
 
+rev_todas, rm_todas, meses_df, parciais = D["rev"], D["rm"], D["meses"], D["parciais"]
+N_MOD = len(D["mod_ader"]) or 5
+lista_meses = meses_df["MES"].tolist()
+completos = [m for m in lista_meses if m not in parciais] or lista_meses
+hoje = agora().normalize()
+
 with st.sidebar:
     st.caption(f"Conectado como {st.user.email}")
-    min_d = min(impl_todos["Data Criacao"].min(), sup_todos["Data Criacao"].min()
-                if not sup_todos.empty else impl_todos["Data Criacao"].min()).date()
-    max_d = agora().date()
-    periodo = st.date_input("Criados entre", (max(min_d, max_d - timedelta(days=180)), max_d),
-                            min_value=min_d, max_value=max_d, format="DD/MM/YYYY")
-    ini, fim = (periodo[0], periodo[-1]) if periodo else (min_d, max_d)
+    ini_m, fim_m = st.select_slider("Período", options=lista_meses,
+                                    value=(lista_meses[max(0, lista_meses.index(completos[-1]) - 11)], completos[-1]),
+                                    format_func=lambda m: rotulo(m, parciais))
+    so_ativas = st.toggle("Só revendas ativas", value=True)
 
-    def multi(rotulo: str, coluna: str) -> list:
-        opcoes = sorted(set(impl_todos[coluna]) | set(sup_todos[coluna] if coluna in sup_todos else []))
-        return st.multiselect(rotulo, opcoes, placeholder="Todos")
+    def multi(rotulo_f: str, coluna: str, base: pd.DataFrame) -> list:
+        return st.multiselect(rotulo_f, sorted(base[coluna].dropna().unique()), placeholder="Todas")
 
-    f_marca, f_uf, f_relator = multi("Marca", "Marca"), multi("UF", "UF"), multi("Relator", "Relator")
+    base_f = rev_todas[rev_todas["ATIVA"] == "Sim"] if so_ativas else rev_todas
+    f_mont = multi("Montadora", "MONTADORA", base_f)
+    f_marca = multi("Marca", "MARCA", base_f[base_f["MONTADORA"].isin(f_mont)] if f_mont else base_f)
+    f_reg = multi("Regional", "REGIONAL", base_f)
+    f_uf = multi("UF", "UF", base_f)
     st.divider()
     if st.button("Recarregar dados", use_container_width=True):
         carregar.clear()
         st.rerun()
     st.button("Sair", on_click=st.logout, use_container_width=True)
 
+rev = base_f
+for col, sel in (("MONTADORA", f_mont), ("MARCA", f_marca), ("REGIONAL", f_reg), ("UF", f_uf)):
+    if sel:
+        rev = rev[rev[col].isin(sel)]
+atrib = ["CHAVE", "REVENDA", "MONTADORA", "MARCA", "CIDADE", "UF", "REGIONAL", "GESTOR", "HOMOLOGADA", "ATIVA",
+         "DATA_PRIMEIRO_ATENDIMENTO", "DATA_ULTIMO_ATENDIMENTO", "DIAS_SEM_USO"]
+rm = rm_todas[rm_todas["CHAVE"].isin(rev["CHAVE"])].merge(rev[atrib], on="CHAVE")
+periodo = lista_meses[lista_meses.index(ini_m):lista_meses.index(fim_m) + 1]
+rm_per = rm[rm["MES"].isin(periodo)]
+mes_ref = fim_m
+mes_ant = lista_meses[lista_meses.index(mes_ref) - 1] if lista_meses.index(mes_ref) > 0 else None
+ref, ant = rm[rm["MES"] == mes_ref], rm[rm["MES"] == mes_ant] if mes_ant else rm.iloc[0:0]
 
-def filtrar(df: pd.DataFrame) -> pd.DataFrame:
-    for col, sel in (("Marca", f_marca), ("UF", f_uf), ("Relator", f_relator)):
-        if sel and col in df.columns:
-            df = df[df[col].isin(sel)]
-    return df
-
-
-ini_ts, fim_ts = pd.Timestamp(ini), pd.Timestamp(fim)
-impl = filtrar(impl_todos)                                   # estado atual: sem corte de período
-impl_per = impl[impl["Data Criacao"].between(ini_ts, fim_ts)]
-sup = filtrar(sup_todos)
-sup_per = sup[sup["Data Criacao"].between(ini_ts, fim_ts)]
-hoje = agora().normalize()
-
+obs_parcial = (f" — {rotulo(mes_ref, parciais)} é parcial: volumes ainda crescem até o fim do mês; "
+               "aderência e proporções já são comparáveis") if mes_ref in parciais else ""
 st.markdown(
-    f"<div class='hdr'><div><h1>Implantação e Onboarding</h1>"
-    f"<p>Período de {ini:%d/%m/%Y} a {fim:%d/%m/%Y}. Filas e alertas mostram a situação atual.</p></div>"
-    f"<div class='lido'>Base lida às {lido_em:%H:%M}</div></div>",
-    unsafe_allow_html=True,
-)
-aba_funil, aba_onb, aba_sup, aba_uso, aba_cards = st.tabs(
-    ["Funil (Quadros 2 a 4)", "Onboarding (Quadro 4)", "Suporte (Quadro 5)", "Uso da ferramenta", "Cards"])
+    f"<div class='hdr'><div><h1>Uso da ferramenta</h1>"
+    f"<p>Mês de referência: {rotulo(mes_ref, parciais)} (último mês do período) · {num(len(rev))} revendas no "
+    f"filtro{html.escape(obs_parcial)}</p></div><div class='lido'>Base lida às {D['lido_em']:%H:%M}</div></div>",
+    unsafe_allow_html=True)
 
-# ---------- Funil ----------
-with aba_funil:
-    abertos = impl[impl["Aberto"]]
-    parados = abertos[abertos["Dias no status atual"] >= DIAS_ALERTA]
-    kpis([dict(t="Em andamento", v=num(len(abertos)))]
-         + [dict(t=q, v=num((abertos["Quadro"] == q).sum()), c=COR_QUADRO[q]) for q in QUADROS]
-         + [dict(t=f"Parados há {DIAS_ALERTA}+ dias", v=num(len(parados)), c=ALERTA)])
+abas = st.tabs(["Visão geral", "Montadoras e regionais", "Por revenda", "Orçamento complementar",
+                "Entrega impecável", "Alertas", "Revendas"])
+aba_geral, aba_mont, aba_rev, aba_comp, aba_ent, aba_alert, aba_lista = abas
 
-    with card("q_fila", "1. Chamados por fila agora", "Chamados não concluídos. Clique numa barra para ver os cards"):
-        por = abertos.groupby("Status").size().reindex([s for s in ORDEM_STATUS if s in set(abertos["Status"])]
-                                                       + sorted(set(abertos["Status"]) - set(ORDEM_STATUS)))
-        cores = [COR_QUADRO.get(QUADRO_DO_STATUS.get(s), CIANO) for s in por.index]
-        fig = barras(por.index, por.values, cor=cores, y_titulo="Chamados", altura=320)
-        fig.update_xaxes(tickangle=-30)
-        clicados = selecao(fig, "g_fila")
-        sel = abertos[abertos["Status"].isin(clicados)] if clicados else abertos
-        st.caption(f"{'Fila: ' + ', '.join(clicados) if clicados else 'Todas as filas'} ({num(len(sel))} cards)")
-        lista(sel.sort_values("Dias no status atual", ascending=False),
-              COLS_CARD + ["Quadro", "Dias no status atual"], "l_fila")
-
-    with card("q_tempo", "2. Tempo médio em cada fila",
-              "Dias, entre os cards criados no período que passaram pela fila (inclui os que já saíram). "
-              "Clique numa barra para ver os cards"):
-        linhas = []
-        for s in ORDEM_STATUS:
-            col = f"Horas em '{s}'"
-            if col in impl_per.columns:
-                passou = impl_per[impl_per[col] > 0]
-                if len(passou):
-                    linhas.append((s, passou[col].mean() / 24, len(passou)))
-        tempos = pd.DataFrame(linhas, columns=["Fila", "Dias", "Cards"])
-        if tempos.empty:
-            st.info("Nenhum card no período.")
-        else:
-            fig = barras(tempos["Fila"], tempos["Dias"], cor=[COR_QUADRO.get(QUADRO_DO_STATUS.get(s), CIANO)
-                                                               for s in tempos["Fila"]],
-                         fmt="%{y:.1f}", y_titulo="Dias (média)", altura=320)
-            fig.update_xaxes(tickangle=-30)
-            clicados = selecao(fig, "g_tempo")
-            fila_sel = clicados[0] if clicados else tempos.sort_values("Dias").iloc[-1]["Fila"]
-            col = f"Horas em '{fila_sel}'"
-            passou = impl_per[impl_per[col] > 0].assign(**{"Dias na fila": lambda d: (d[col] / 24).round(1)})
-            st.caption(f"Cards que passaram por **{fila_sel}**"
-                       + ("" if clicados else " (a fila mais demorada; clique em outra barra para trocar)"))
-            lista(passou.sort_values("Dias na fila", ascending=False), COLS_CARD + ["Dias na fila"], "l_tempo")
-
-    with card("q_alerta", "4. Alerta de chamado parado na mesma fila",
-              "Chamados abertos sem trocar de fila, do mais antigo para o mais recente"):
-        limite = st.slider("Dias sem sair da fila", 3, 60, DIAS_ALERTA, key="lim_alerta")
-        par = abertos[abertos["Dias no status atual"] >= limite].copy()
-        par["Faixa"] = pd.cut(par["Dias no status atual"], [-1, 14, 29, np.inf],
-                              labels=["7 a 14 dias", "15 a 29 dias", "30 dias ou mais"])
-        kpis([dict(t="7 a 14 dias", v=num((par["Faixa"] == "7 a 14 dias").sum()), c=CIANO),
-              dict(t="15 a 29 dias", v=num((par["Faixa"] == "15 a 29 dias").sum()), c=AZUL_ESCURO),
-              dict(t="30 dias ou mais", v=num((par["Faixa"] == "30 dias ou mais").sum()), c=ALERTA)])
-        lista(par.sort_values("Dias no status atual", ascending=False),
-              ["Link", "Resumo", "Status", "Dias no status atual", "Faixa", "Status desde", "Relator", "UF"], "l_alerta")
-
-# ---------- Onboarding ----------
-with aba_onb:
-    st.caption("Indicadores dos cards criados no período escolhido, exceto o Hypercare, que mostra a situação atual.")
-
-    with card("q_pesq", "3. Pesquisa de satisfação"):
-        enviadas = impl_per[impl_per["Pesquisa recebida"].isin(["Sim", "Não"])]
-        respondidas = impl_per[impl_per["Pesquisa recebida"] == "Sim"]
-        kpis([dict(t="Pesquisas respondidas", v=num(len(respondidas))),
-              dict(t="Nota média", v="—" if respondidas["Nota geral"].isna().all()
-                   else f"{respondidas['Nota geral'].mean():.1f}".replace(".", ","), c=LIMA),
-              dict(t="Taxa de resposta", v=pct(razao(len(respondidas), len(enviadas))), c=CIANO)])
-        lista(respondidas.sort_values("Nota geral"), COLS_CARD + ["Nota geral"], "l_pesq",
-              extra={"Nota geral": st.column_config.NumberColumn("Nota", format="%.1f")})
-
-    with card("q_retrab", "5. Retrabalho"):
-        com = impl_per[impl_per["Houve retrabalho"] == "Sim"]
-        kpis([dict(t="Chamados com retrabalho", v=num(len(com)), c=ALERTA),
-              dict(t="Ocorrências de retrabalho", v=num(com["Total retrabalho"].fillna(1).sum()), c=AZUL_ESCURO),
-              dict(t="% dos chamados do período", v=pct(razao(len(com), len(impl_per))), c=CIANO)])
-        lista(com.sort_values("Total retrabalho", ascending=False),
-              COLS_CARD + ["Total retrabalho", "Classificacao retrabalho"], "l_retrab")
-
-    with card("q_uso", "6. Revendas sem registro de primeiro uso",
-              "Ativadas (saíram de Implantação Presencial) e sem data de primeiro uso no Jira nem no banco"):
-        sem_uso = impl[impl["Data Ativacao"].notna() & impl["Primeiro uso"].isna()
-                       & ~impl["Status"].isin(["Implantação Cancelada", "Implantação Não Autorizada"])].copy()
-        sem_uso["Dias desde a ativação"] = (hoje - sem_uso["Data Ativacao"]).dt.days
-        kpis([dict(t="Revendas sem primeiro uso", v=num(len(sem_uso)), c=ALERTA),
-              dict(t="Há mais de 15 dias", v=num((sem_uso["Dias desde a ativação"] > 15).sum()), c=AZUL_ESCURO)])
-        lista(sem_uso.sort_values("Dias desde a ativação", ascending=False),
-              ["Link", "Revenda", "UF", "Relator", "Data Ativacao", "Dias desde a ativação", "Status"], "l_semuso")
-
-    with card("q_hyper", "7. Acompanhamento do Hypercare",
-              "Marcos de 7, 15 e 30 dias contados a partir do início do Hypercare"):
-        hyp = impl[(impl["Status"] == "Hypercare") | impl["Saida Hypercare"].notna()].copy()
-        hyp = hyp[hyp["Inicio Hypercare"].notna()]
-        hyp["Em Hypercare"] = hyp["Status"] == "Hypercare"
-        hyp["Dias em Hypercare"] = ((hyp["Saida Hypercare"].where(~hyp["Em Hypercare"], hoje)
-                                     - hyp["Inicio Hypercare"]).dt.days)
-        tabela, pend = {}, []
-        for m in (7, 15, 30):
-            feito = hyp[f"Avaliacao {m} dias"] == "Sim"
-            dentro = hyp["Em Hypercare"]
-            tabela[f"{m} dias"] = {
-                "Total em Hypercare": int(dentro.sum()),
-                "No prazo": int((dentro & ~feito & (hyp["Dias em Hypercare"] < m)).sum()),
-                "Atrasada": int((dentro & ~feito & (hyp["Dias em Hypercare"] >= m)).sum()),
-                "Realizada": int((dentro & feito).sum()),
-            }
-            pend.append(np.where(dentro & ~feito & (hyp["Dias em Hypercare"] >= m), f"{m} dias", ""))
-        completos = ~hyp["Em Hypercare"] & (hyp[[f"Avaliacao {m} dias" for m in (7, 15, 30)]] == "Sim").all(axis=1)
-        resumo_h = pd.DataFrame(tabela)
-        resumo_h.loc["Encerrado completo"] = int(completos.sum())
-        resumo_h.loc["Encerrado incompleto"] = int((~hyp["Em Hypercare"] & ~completos).sum())
-        st.dataframe(resumo_h, use_container_width=True)
-        hyp["Avaliação atrasada"] = [", ".join(p for p in trio if p) for trio in zip(*pend)] if len(hyp) else []
-        atrasados = hyp[hyp["Avaliação atrasada"] != ""]
-        st.markdown(f"**Fila de alerta: avaliações atrasadas** ({num(len(atrasados))})")
-        lista(atrasados.sort_values("Dias em Hypercare", ascending=False),
-              ["Link", "Resumo", "UF", "Relator", "Inicio Hypercare", "Dias em Hypercare", "Avaliação atrasada"],
-              "l_hyp_atr")
-        incompletos = hyp[~hyp["Em Hypercare"] & ~completos]
-        with st.expander(f"Saíram do Hypercare com avaliação em branco ({num(len(incompletos))})"):
-            lista(incompletos, ["Link", "Resumo", "UF", "Relator", "Inicio Hypercare", "Saida Hypercare",
-                                "Avaliacao 7 dias", "Avaliacao 15 dias", "Avaliacao 30 dias"], "l_hyp_inc")
-        with st.expander(f"Todos em Hypercare agora ({num(int(hyp['Em Hypercare'].sum()))})"):
-            lista(hyp[hyp["Em Hypercare"]], ["Link", "Resumo", "UF", "Relator", "Inicio Hypercare",
-                                             "Dias em Hypercare", "Avaliacao 7 dias", "Avaliacao 15 dias",
-                                             "Avaliacao 30 dias"], "l_hyp_todos")
-
-# ---------- Suporte ----------
-with aba_sup:
-    if sup.empty:
-        st.info("A aba SUPORTE ainda não existe na planilha. Rode o integracao_implantacao.py atualizado.")
-    else:
-        mes_atual = hoje.to_period("M")
-        no_mes = sup[sup["Data Criacao"].dt.to_period("M") == mes_atual]
-        mes_ant = sup[sup["Data Criacao"].dt.to_period("M") == mes_atual - 1]
-        var = razao(len(no_mes) - len(mes_ant), len(mes_ant))
-        resolvidos = sup_per[~sup_per["Aberto"]]
-        kpis([
-            dict(t=f"8. Chamados em {rotulo_mes(mes_atual.to_timestamp())}", v=num(len(no_mes)),
-                 d=None if pd.isna(var) else (f"{'▲' if var > 0 else '▼'} {abs(var):.0%} vs. mês anterior"
-                                             .replace(".", ","), "")),
-            dict(t="9. 1ª resposta no SLA", v=pct(sup_per["SLA 1ª resposta OK"].mean()), c=LIMA,
-                 d=(f"tempo médio {horas(sup_per['Tempo_1a_Resposta_h'].mean())}", "")),
-            dict(t="10. Resolução no SLA", v=pct(resolvidos["SLA resolução OK"].mean()), c=LIMA,
-                 d=(f"tempo médio {horas(resolvidos['Tempo_Resolucao_h'].mean())}", "")),
-            dict(t="Em aberto agora", v=num(sup["Aberto"].sum()), c=CIANO),
-        ])
-        with st.expander(f"Chamados de {rotulo_mes(mes_atual.to_timestamp())} ({num(len(no_mes))})"):
-            lista(no_mes.sort_values("Data Criacao", ascending=False),
-                  ["Link", "Resumo", "Status", "Motivo", "Relator", "UF", "Data Criacao"], "l_mes")
-
-        e, d = st.columns(2, gap="medium")
-        with e, card("q_sla1", "9. 1ª resposta fora do prazo ou em risco",
-                     "Fora do prazo no período e abertos com menos de 25% do prazo restante"):
-            risco1 = sup[sup["Aberto"] & (sup["Tempo_Restante_1a_Resposta_h"] <= 0.25 * sup["SLA_1a_Resposta_h"])]
-            fora1 = pd.concat([sup_per[sup_per["SLA_1a_Resposta_Violado"] == "Sim"], risco1]).drop_duplicates("Chamado")
-            fora1["Situação"] = np.where(fora1["SLA_1a_Resposta_Violado"] == "Sim", "Fora do prazo", "Em risco")
-            lista(fora1.sort_values("Data Criacao", ascending=False),
-                  ["Link", "Situação", "Relator", "Tempo_1a_Resposta_h", "Status"], "l_sla1",
-                  extra={"Tempo_1a_Resposta_h": st.column_config.NumberColumn("Tempo decorrido (h)", format="%.1f")})
-        with d, card("q_sla2", "10. Resolução estourada ou próxima de estourar",
-                     "Abertos com o prazo estourado ou com menos de 25% restante"):
-            risco2 = sup[sup["Aberto"] & (sup["Tempo_Restante_Resolucao_h"] <= 0.25 * sup["SLA_Resolucao_h"])].copy()
-            risco2["Situação"] = np.where(risco2["Tempo_Restante_Resolucao_h"] < 0, "Estourado", "Próximo de estourar")
-            risco2["Dias em aberto"] = (hoje - risco2["Data Criacao"]).dt.days
-            lista(risco2.sort_values("Dias em aberto", ascending=False),
-                  ["Link", "Situação", "Status", "Relator", "Dias em aberto"], "l_sla2")
-
-        with card("q_motivo", "11. Motivos dos chamados", "Chamados do período. Clique numa barra para ver os cards"):
-            mot = sup_per["Motivo"].value_counts()
-            if mot.empty:
-                st.info("Nenhum chamado no período.")
-            else:
-                rot = [f"{m} ({v / mot.sum():.0%})" for m, v in mot.items()]
-                fig = barras(rot, mot.values, cor=AZUL, horizontal=True, fmt="%{y:,.0f}",
-                             altura=max(260, 34 * len(mot)))
-                clicados = selecao(fig, "g_motivo", eixo="y")
-                escolhidos = [re.sub(r" \(\d+%\)$", "", c) for c in clicados]
-                sel = sup_per[sup_per["Motivo"].isin(escolhidos)] if escolhidos else sup_per
-                st.caption(f"{', '.join(escolhidos) if escolhidos else 'Todos os motivos'} ({num(len(sel))} cards)")
-                lista(sel.sort_values("Data Criacao", ascending=False),
-                      ["Link", "Resumo", "Motivo", "Status", "Relator", "UF", "Data Criacao"], "l_motivo")
-
-        with card("q_evol", "12. Recebidos × resolvidos nos últimos 12 meses",
-                  "Barras: chamados criados e resolvidos em cada mês. Linha: saldo em aberto no fim do mês. "
-                  "Clique num mês para ver os cards recebidos"):
-            meses = pd.period_range(mes_atual - 11, mes_atual, freq="M")
-            receb = sup["Data Criacao"].dt.to_period("M").value_counts().reindex(meses, fill_value=0)
-            resol = sup["Data Resolucao"].dt.to_period("M").value_counts().reindex(meses, fill_value=0)
-            saldo = [((sup["Data Criacao"].dt.to_period("M") <= m)
-                      & ~(sup["Data Resolucao"].dt.to_period("M") <= m)).sum() for m in meses]
-            rot = [rotulo_mes(m.to_timestamp()) for m in meses]
-            fig = go.Figure()
-            fig.add_bar(name="Recebidos", x=rot, y=receb.values, marker_color=AZUL, texttemplate="%{y}",
-                        textposition="outside", cliponaxis=False)
-            fig.add_bar(name="Resolvidos", x=rot, y=resol.values, marker=dict(color=LIMA, line=dict(color=LIMA_ESCURO, width=1)),
-                        texttemplate="%{y}", textposition="outside", cliponaxis=False)
-            fig.add_scatter(name="Saldo em aberto", x=rot, y=saldo, mode="lines+markers",
-                            line=dict(color=ALERTA, width=3))
-            fig.update_layout(barmode="group")
-            clicados = selecao(estilo(fig, 340, legenda=True, y_titulo="Chamados"), "g_evol")
-            if clicados:
-                mes_sel = meses[rot.index(clicados[0])]
-                rec_mes = sup[sup["Data Criacao"].dt.to_period("M") == mes_sel]
-                st.caption(f"Recebidos em {clicados[0]} ({num(len(rec_mes))})")
-                lista(rec_mes.sort_values("Data Criacao"), ["Link", "Resumo", "Motivo", "Status", "Relator",
-                                                            "Data Criacao", "Data Resolucao"], "l_evol")
-
-# ---------- Uso da ferramenta ----------
-with aba_uso:
-    impl_rev = impl[impl["Revenda_Banco"] != "Não Informado"].copy()
-    impl_rev["Dias sem atendimento"] = (hoje - impl_rev["DATA_ULTIMO_ATENDIMENTO"]).dt.days
-    alertas = impl[impl["Alerta_Cadastro"] != "Não Informado"]
+# ---------- Visão geral ----------
+with aba_geral:
+    r, a = resumo_grupo(ref), resumo_grupo(ant)
     kpis([
-        dict(t="Revendas encontradas no banco", v=num(impl_rev["Revenda_Banco"].nunique())),
-        dict(t="Média de dias da implantação ao 1º atendimento", v="—" if impl_rev["DIAS_IMPLANT_ATE_1O_ATEND"].isna().all()
-             else f"{impl_rev['DIAS_IMPLANT_ATE_1O_ATEND'].mean():.0f}", c=AZUL_ESCURO),
-        dict(t="Sem atendimento há mais de 30 dias", v=num((impl_rev["Dias sem atendimento"] > 30).sum()), c=ALERTA),
-        dict(t="Alertas de cadastro", v=num(len(alertas)), c=CIANO),
+        dict(t="Revendas usando no mês", v=f"{num(r['Com uso'])} de {num(r['Revendas'])}",
+             d=delta_qtd(r["Com uso"], a["Com uso"]) if mes_ant else None),
+        dict(t="Aderência (homologadas)", v=pct(r["Aderência"] / 100), c=LIMA,
+             d=delta_pp(r["Aderência"] / 100, a["Aderência"] / 100) if mes_ant else None),
+        dict(t="Módulos por passagem", v="—" if pd.isna(r["Módulos por passagem"])
+             else f"{r['Módulos por passagem']:.2f}".replace(".", ","), c=CIANO),
+        dict(t=f"Amplitude média (de {N_MOD} módulos)", v="—" if pd.isna(r["Amplitude média"])
+             else f"{r['Amplitude média']:.1f}".replace(".", ","), c=AZUL_ESCURO),
+        dict(t="OS via Mobato ÷ OS do DMS", v=pct(r["OS Mobato ÷ DMS"] / 100), c=AZUL),
     ])
-    with card("q_usotab", "Uso por revenda implantada", "Mês corrente e acumulado, do banco da Mobato"):
-        lista(impl_rev.sort_values("Dias sem atendimento", ascending=False),
-              ["Link", "Revenda_Banco", "Marca", "UF", "Status", "DATA_IMPLANTACAO", "DATA_PRIMEIRO_ATENDIMENTO",
-               "DIAS_IMPLANT_ATE_1O_ATEND", "DATA_ULTIMO_ATENDIMENTO", "Dias sem atendimento",
-               "QTD_ATENDIMENTO_CHECKLIST", "QTD_ATENDIMENTO_CHECKLIST_ACUMULADA", "QTD_ATENDIMENTO_ORCAMENTO",
-               "QTD_ATENDIMENTO_ORCAMENTO_ACUMULADO", "QTD_OS", "QTD_OS_ACUMULADA"], "l_uso", altura=520,
-              extra={"Revenda_Banco": "Revenda", "DATA_IMPLANTACAO": st.column_config.DateColumn("Implantação", format="DD/MM/YYYY"),
-                     "DATA_PRIMEIRO_ATENDIMENTO": st.column_config.DateColumn("1º atendimento", format="DD/MM/YYYY"),
-                     "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY"),
-                     "DIAS_IMPLANT_ATE_1O_ATEND": "Dias até o 1º atend.",
-                     "QTD_ATENDIMENTO_CHECKLIST": "Checklists (mês)", "QTD_ATENDIMENTO_CHECKLIST_ACUMULADA": "Checklists (total)",
-                     "QTD_ATENDIMENTO_ORCAMENTO": "Orçamentos (mês)", "QTD_ATENDIMENTO_ORCAMENTO_ACUMULADO": "Orçamentos (total)",
-                     "QTD_OS": "OS (mês)", "QTD_OS_ACUMULADA": "OS (total)"})
-    if len(alertas):
-        with card("q_cad", "Alertas de cadastro", "Em etapa que exige a revenda criada no banco, mas o CNPJ não foi encontrado"):
-            lista(alertas, ["Link", "Resumo", "Status", "Relator", "UF", "Alerta_Cadastro"], "l_cad")
+    st.caption(f"Aderência = volume dos {N_MOD} módulos ({', '.join(D['mod_ader'])}) ÷ (passagens × {N_MOD}), "
+               "só nas marcas homologadas e nas revendas com passagem no DMS no mês. 100% = os "
+               f"{N_MOD} módulos usados em toda passagem.")
 
-# ---------- Cards ----------
-with aba_cards:
-    origem = st.radio("Base", ["Implantação", "Suporte"], horizontal=True)
-    base_cards = impl_per if origem == "Implantação" else sup_per
-    dica = "Número do card: 48 mostra os que começam com 48, 488 afunila, e assim por diante"
-    busca = (st_keyup("Buscar card", placeholder=dica, debounce=300, key="busca_card") if st_keyup
-             else st.text_input("Buscar card", placeholder=dica, key="busca_card"))
-    prefixos = tuple(re.findall(r"\d+", busca or ""))
-    if prefixos:
-        todos = impl if origem == "Implantação" else sup
-        numero = todos["Chamado"].astype(str).str.extract(r"(\d+)$", expand=False).fillna("")
-        base_cards = todos[numero.str.startswith(prefixos)]
-    with card("q_cards", f"Cards de {origem.lower()}", f"{num(len(base_cards))} cards"):
-        colunas = (["Link", "Resumo", "Status", "Quadro", "Request Type", "Relator", "Responsável", "UF", "Marca",
-                    "Data Criacao", "Dias no status atual"] if origem == "Implantação" else
-                   ["Link", "Resumo", "Status", "Motivo", "Relator", "Responsável", "UF", "Marca", "Data Criacao",
-                    "Data Resolucao", "SLA_1a_Resposta_Violado", "SLA_Resolucao_Violado"])
-        lista(base_cards.sort_values("Data Criacao", ascending=False), colunas, "l_cards", altura=560)
-        csv = base_cards.drop(columns=["Link"]).to_csv(index=False, sep=";", decimal=",", date_format="%d/%m/%Y")
-        st.download_button("Baixar CSV", csv.encode("utf-8-sig"), f"cards_{origem.lower()}.csv", "text/csv")
+    evol = rm_per.groupby("MES").apply(resumo_grupo, include_groups=False).reindex(periodo)
+    rot = [rotulo(m, parciais) for m in periodo]
+    e, d = st.columns(2, gap="medium")
+    with e, card("g_ader", "Aderência por mês", f"Homologadas. Linha tracejada: meta de {META_ADERENCIA:.0%}"):
+        fig = go.Figure(go.Scatter(x=rot, y=evol["Aderência"], mode="lines+markers+text", line=dict(color=AZUL, width=3),
+                                   text=[f"{v:.0f}%" if pd.notna(v) else "" for v in evol["Aderência"]],
+                                   textposition="top center", hovertemplate="%{y:.1f}%<extra></extra>"))
+        fig.add_hline(y=META_ADERENCIA * 100, line_dash="dash", line_color=TINTA_SUAVE)
+        grafico(estilo(fig, 300, y_titulo="%"), "g_ader")
+    with d, card("g_usando", "Revendas usando a ferramenta por mês", "Com pelo menos um registro em qualquer módulo"):
+        grafico(barras(rot, evol["Com uso"].values, cor=CIANO, contorno=AZUL, y_titulo="Revendas"), "g_usando")
+
+    with card("g_mod", "Volume por módulo e mês", "Registros no mês. * = mês parcial"):
+        uso_per = D["uso"][D["uso"]["CHAVE"].isin(rev["CHAVE"]) & D["uso"]["MES"].isin(periodo)]
+        piv = uso_per.pivot_table(index="MES", columns="MODULO", values="QTD", aggfunc="sum").reindex(periodo).fillna(0)
+        cores = [AZUL, CIANO, LIMA, LIMA_ESCURO, AZUL_ESCURO, "#9DB4BF", "#C9D6DD", "#E1E8EC"]
+        fig = go.Figure()
+        for i, mod in enumerate([m for m in D["ordem_mod"] if m in piv.columns]):
+            fig.add_bar(name=mod + ("" if mod in D["mod_ader"] else " (fora da aderência)"), x=rot, y=piv[mod],
+                        marker_color=cores[i % len(cores)])
+        fig.update_layout(barmode="stack")
+        grafico(estilo(fig, 360, legenda=True, y_titulo="Registros"), "g_mod")
+
+# ---------- Montadoras e regionais ----------
+def tabela_grupo(col: str, chave_t: str) -> None:
+    atual = ref.groupby(col).apply(resumo_grupo, include_groups=False)
+    anterior = ant.groupby(col).apply(resumo_grupo, include_groups=False) if mes_ant else None
+    if anterior is not None:
+        atual["Δ aderência (p.p.)"] = atual["Aderência"] - anterior["Aderência"].reindex(atual.index)
+    st.dataframe(atual.sort_values("Revendas", ascending=False).reset_index(), hide_index=True, key=chave_t,
+                 column_config={
+                     "Aderência": COL_PCT_BARRA, "OS Mobato ÷ DMS": st.column_config.NumberColumn(format="%.0f%%"),
+                     "Módulos por passagem": st.column_config.NumberColumn(format="%.2f"),
+                     "Amplitude média": st.column_config.NumberColumn(format="%.1f"),
+                     "Δ aderência (p.p.)": st.column_config.NumberColumn(format="%+.1f"),
+                     **{c: st.column_config.NumberColumn(format="%d") for c in
+                        ("Revendas", "Com uso", "Passagens", "Volume 5 módulos")}})
+
+
+with aba_mont:
+    hom = ref[ref["HOMOLOGADA"]]
+    with card("m_bar", f"Aderência por montadora homologada em {rotulo(mes_ref, parciais)}",
+              f"Linha tracejada: meta de {META_ADERENCIA:.0%}"):
+        por_m = hom.groupby("MONTADORA").apply(aderencia, include_groups=False).mul(100).dropna().sort_values()
+        if por_m.empty:
+            st.info("Nenhuma revenda homologada com passagens no mês.")
+        else:
+            fig = barras(por_m.index, por_m.values, horizontal=True, fmt="%{x:.0f}%",
+                         cor=[ALERTA if v < META_ADERENCIA * 100 else LIMA for v in por_m.values],
+                         altura=max(260, 40 * len(por_m)))
+            fig.update_traces(texttemplate="%{x:.0f}%")
+            fig.add_vline(x=META_ADERENCIA * 100, line_dash="dash", line_color=TINTA_SUAVE)
+            grafico(fig, "g_mont")
+    with card("m_tab", "Por montadora", "Mês de referência; Δ comparado ao mês anterior"):
+        tabela_grupo("MONTADORA", "t_mont")
+    with card("m_evol", "Aderência por montadora ao longo do período", "Homologadas"):
+        ev = (rm_per[rm_per["HOMOLOGADA"]].groupby(["MONTADORA", "MES"]).apply(aderencia, include_groups=False)
+              .mul(100).unstack("MONTADORA").reindex(periodo))
+        fig = go.Figure()
+        for i, mont in enumerate(ev.columns):
+            fig.add_scatter(x=rot, y=ev[mont], name=mont, mode="lines+markers",
+                            line=dict(width=2.5, color=[AZUL, LIMA_ESCURO, CIANO, ALERTA, AZUL_ESCURO, "#9DB4BF",
+                                                        "#E0A100"][i % 7]))
+        grafico(estilo(fig, 340, legenda=True, y_titulo="%"), "g_mont_evol")
+    with card("r_tab", "Por regional", "Regional da carteira da revenda (UF e cidade)"):
+        tabela_grupo("REGIONAL", "t_reg")
+    with card("ma_tab", "Por marca", "Todas as marcas do filtro"):
+        tabela_grupo("MARCA", "t_marca")
+
+# ---------- Por revenda ----------
+with aba_rev:
+    rk = ref.copy()
+    rk["Aderência"] = aderencia_revenda(rk)
+    ant_ader = aderencia_revenda(ant).set_axis(ant["CHAVE"]) if mes_ant else pd.Series(dtype=float)
+    rk["Δ aderência (p.p.)"] = rk["Aderência"] - rk["CHAVE"].map(ant_ader)
+    rk["Volume anterior"] = rk["CHAVE"].map(ant.set_index("CHAVE")["VOLUME_5MOD"]) if mes_ant else np.nan
+    opcoes = rk.sort_values("REVENDA")
+    escolha = st.selectbox("Ver detalhe da revenda", opcoes["CHAVE"], index=None, placeholder="Busque pelo nome",
+                           format_func=lambda k: f"{opcoes.set_index('CHAVE').at[k, 'REVENDA']} ({k})")
+    if escolha:
+        hist = rm[rm["CHAVE"] == escolha].set_index("MES").reindex(lista_meses).fillna(0)
+        info = rev.set_index("CHAVE").loc[escolha]
+        st.markdown(f"**{html.escape(info['REVENDA'])}** · {html.escape(info['MARCA'])} · "
+                    f"{html.escape(info['CIDADE'])}/{html.escape(info['UF'])} · {html.escape(info['REGIONAL'])}"
+                    + ("" if info["HOMOLOGADA"] else " · marca não homologada (sem aderência)"))
+        lin = rk[rk["CHAVE"] == escolha].iloc[0]
+        kpis([
+            dict(t=f"Aderência em {rotulo(mes_ref, parciais)}", v=pct(lin["Aderência"] / 100), c=LIMA,
+                 d=delta_pp(lin["Aderência"] / 100, lin["Aderência"] / 100 - lin["Δ aderência (p.p.)"] / 100)
+                 if pd.notna(lin["Δ aderência (p.p.)"]) else None),
+            dict(t="Passagens no mês", v=num(lin["PASSAGENS"]), c=CIANO),
+            dict(t=f"Volume dos {N_MOD} módulos", v=num(lin["VOLUME_5MOD"]),
+                 d=delta_qtd(lin["VOLUME_5MOD"], lin["Volume anterior"]) if pd.notna(lin["Volume anterior"]) else None),
+            dict(t="Módulos usados no mês", v=f"{int(lin['AMPLITUDE'])} de {N_MOD}", c=AZUL_ESCURO),
+            dict(t="Último atendimento", v="—" if pd.isna(info["DATA_ULTIMO_ATENDIMENTO"])
+                 else f"{info['DATA_ULTIMO_ATENDIMENTO']:%d/%m/%Y}", c=AZUL),
+        ])
+        e, d = st.columns([3, 2], gap="medium")
+        with e, card("rv_heat", "Uso por módulo e mês", "Registros; células vazias = sem uso"):
+            u = D["uso"][D["uso"]["CHAVE"] == escolha].pivot_table(index="MODULO", columns="MES", values="QTD",
+                                                                    aggfunc="sum")
+            u = u.reindex(index=D["ordem_mod"], columns=lista_meses).fillna(0)
+            fig = go.Figure(go.Heatmap(
+                z=u.values, x=[rotulo(m, parciais) for m in lista_meses], y=u.index,
+                colorscale=[[0, "#F4F7F9"], [0.0001, "#D6EEF3"], [1, AZUL]], showscale=False,
+                text=u.values.astype(int), texttemplate="%{text}", hovertemplate="%{y} · %{x}: %{z}<extra></extra>"))
+            fig.update_yaxes(autorange="reversed")
+            grafico(estilo(fig, 330), "g_heat")
+        with d, card("rv_ader", "Aderência e passagens por mês"):
+            a_hist = (hist["VOLUME_5MOD"] / (hist["PASSAGENS"] * N_MOD) * 100).where(hist["PASSAGENS"] > 0)
+            fig = go.Figure()
+            fig.add_bar(x=[rotulo(m, parciais) for m in lista_meses], y=hist["PASSAGENS"], name="Passagens",
+                        marker_color="#D6EEF3")
+            fig.add_scatter(x=[rotulo(m, parciais) for m in lista_meses], y=a_hist, name="Aderência (%)",
+                            yaxis="y2", mode="lines+markers", line=dict(color=LIMA_ESCURO, width=3))
+            fig.update_layout(yaxis2=dict(overlaying="y", side="right"))
+            estilo(fig, 330, legenda=True, y_titulo="Passagens")
+            fig.update_layout(yaxis2=dict(showgrid=False, ticksuffix="%", rangemode="tozero"))
+            grafico(fig, "g_rv_ader")
+
+    with card("rv_rank", f"Revendas em {rotulo(mes_ref, parciais)}", "Da menor para a maior aderência; "
+              "marcas não homologadas ficam sem aderência"):
+        lista(rk.sort_values(["Aderência", "VOLUME_5MOD"], na_position="last"),
+              ["REVENDA", "MONTADORA", "MARCA", "UF", "REGIONAL", "PASSAGENS", "VOLUME_5MOD", "Aderência",
+               "Δ aderência (p.p.)", "AMPLITUDE", "OS_MOBATO", "OS_DMS", "DATA_ULTIMO_ATENDIMENTO"],
+              "l_rank", altura=520,
+              extra={"REVENDA": "Revenda", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
+                     "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d"),
+                     "VOLUME_5MOD": st.column_config.NumberColumn(f"Volume {N_MOD} módulos", format="%d"),
+                     "Aderência": COL_PCT_BARRA,
+                     "Δ aderência (p.p.)": st.column_config.NumberColumn(format="%+.1f"),
+                     "AMPLITUDE": st.column_config.NumberColumn("Módulos usados", format="%d"),
+                     "OS_MOBATO": st.column_config.NumberColumn("OS Mobato", format="%d"),
+                     "OS_DMS": st.column_config.NumberColumn("OS DMS", format="%d"),
+                     "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY")})
+
+# ---------- Orçamento complementar ----------
+with aba_comp:
+    comp = D["comp"]
+    comp = comp[comp["CHAVE"].isin(rev["CHAVE"]) & comp["MES"].isin(periodo)].merge(rev[atrib], on="CHAVE") \
+        if not comp.empty else comp
+    if comp.empty:
+        st.info("Nenhum orçamento complementar no período e filtros escolhidos.")
+    else:
+        tot = comp[COLS_COMP].sum()
+        val = lambda s: tot[f"PECA_{s}"] + tot[f"SERVICO_{s}"]  # noqa: E731
+        st.caption(f"Período: {rotulo(periodo[0], parciais)} a {rotulo(periodo[-1], parciais)}. Valores com desconto. "
+                   "Aprovação: aceite do cliente (aprovado, reprovado ou ainda pendente).")
+        kpis([
+            dict(t="Orçamentos complementares", v=num(tot["QTD_OC"])),
+            dict(t="Taxa de aprovação", v=pct(razao(tot["QTD_OC_APROVADO"], tot["QTD_OC_APROVADO"] + tot["QTD_OC_REPROVADO"])),
+                 c=LIMA, d=(f"{num(tot['QTD_OC_PENDENTE'])} pendentes", "")),
+            dict(t="Valor gerado", v=reais(val("GERADO")), c=AZUL_ESCURO),
+            dict(t="Valor aprovado", v=reais(val("APROVADO")), c=LIMA_ESCURO,
+                 d=(f"peças {reais(tot['PECA_APROVADO'])} · serviços {reais(tot['SERVICO_APROVADO'])}", "")),
+            dict(t="Valor reprovado", v=reais(val("REPROVADO")), c=ALERTA,
+                 d=(f"pendente {reais(val('PENDENTE'))}", "")),
+        ])
+        with card("c_mes", "Valor por mês", "Peças + serviços, por situação do aceite"):
+            pm = comp.groupby("MES")[COLS_COMP].sum().reindex(periodo).fillna(0)
+            fig = go.Figure()
+            for s, nome, cor in (("APROVADO", "Aprovado", LIMA), ("REPROVADO", "Reprovado", ALERTA),
+                                 ("PENDENTE", "Pendente", "#C9D6DD")):
+                fig.add_bar(x=[rotulo(m, parciais) for m in periodo], y=pm[f"PECA_{s}"] + pm[f"SERVICO_{s}"],
+                            name=nome, marker_color=cor, hovertemplate="R$ %{y:,.0f}<extra></extra>")
+            fig.update_layout(barmode="stack")
+            grafico(estilo(fig, 320, legenda=True, y_titulo="R$"), "g_comp_mes")
+
+        def tabela_comp(col: str, chave_t: str, top: int | None = None) -> None:
+            t = comp.groupby(col)[COLS_COMP].sum()
+            t["Taxa de aprovação"] = (t["QTD_OC_APROVADO"] / (t["QTD_OC_APROVADO"] + t["QTD_OC_REPROVADO"]) * 100)
+            t = t.sort_values("PECA_GERADO", ascending=False)
+            t = t.head(top) if top else t
+            nomes = {"QTD_OC": "Orçamentos", "QTD_OC_APROVADO": "Aprovados", "QTD_OC_REPROVADO": "Reprovados",
+                     "QTD_OC_PENDENTE": "Pendentes", "PECA_GERADO": "Peças gerado", "PECA_APROVADO": "Peças aprovado",
+                     "PECA_REPROVADO": "Peças reprovado", "PECA_PENDENTE": "Peças pendente",
+                     "SERVICO_GERADO": "Serviços gerado", "SERVICO_APROVADO": "Serviços aprovado",
+                     "SERVICO_REPROVADO": "Serviços reprovado", "SERVICO_PENDENTE": "Serviços pendente"}
+            t = t.rename(columns=nomes).reset_index()
+            st.dataframe(t, hide_index=True, key=chave_t, height=min(520, 38 + 35 * len(t)), column_config={
+                "Taxa de aprovação": COL_PCT_BARRA,
+                **{c: st.column_config.NumberColumn(format="%d") for c in ("Orçamentos", "Aprovados", "Reprovados",
+                                                                            "Pendentes")},
+                **{c: st.column_config.NumberColumn(format="R$ %.0f") for c in nomes.values() if c.startswith(("Peças", "Serviços"))}})
+
+        with card("c_mont", "Por montadora"):
+            tabela_comp("MONTADORA", "t_comp_mont")
+        with card("c_rev", "Por revenda", "Ordenado pelo valor de peças gerado"):
+            tabela_comp("REVENDA", "t_comp_rev")
+
+# ---------- Entrega impecável ----------
+with aba_ent:
+    ent = D["ent"]
+    ent = ent[ent["CHAVE"].isin(rev["CHAVE"]) & ent["MES"].isin(periodo)].merge(rev[atrib], on="CHAVE") \
+        if not ent.empty else ent
+    st.caption("Checklists de entrega de veículo (departamento VE) das marcas Stellantis, por categoria.")
+    if ent.empty:
+        st.info("Nenhuma execução no período e filtros escolhidos.")
+    else:
+        kpis([dict(t="Execuções no período", v=num(ent["QTD"].sum())),
+              dict(t="Revendas com execução", v=num(ent["CHAVE"].nunique()), c=CIANO),
+              dict(t="Categorias", v=num(ent["CATEGORIA"].nunique()), c=AZUL_ESCURO)])
+        with card("e_mes", "Execuções por mês e categoria"):
+            pe = ent.pivot_table(index="MES", columns="CATEGORIA", values="QTD", aggfunc="sum").reindex(periodo).fillna(0)
+            fig = go.Figure()
+            for i, cat in enumerate(pe.sum().sort_values(ascending=False).index):
+                fig.add_bar(x=[rotulo(m, parciais) for m in periodo], y=pe[cat], name=cat,
+                            marker_color=[AZUL, CIANO, LIMA, LIMA_ESCURO, AZUL_ESCURO, "#9DB4BF", "#C9D6DD"][i % 7])
+            fig.update_layout(barmode="stack")
+            grafico(estilo(fig, 340, legenda=True, y_titulo="Execuções"), "g_ent")
+        with card("e_rev", "Por revenda e categoria", "Execuções no período"):
+            pr = ent.pivot_table(index=["REVENDA", "MARCA", "UF"], columns="CATEGORIA", values="QTD",
+                                 aggfunc="sum").fillna(0).astype(int)
+            pr["Total"] = pr.sum(axis=1)
+            pr = pr.sort_values("Total", ascending=False).reset_index()
+            st.dataframe(pr, hide_index=True, key="t_ent", height=min(560, 38 + 35 * len(pr)))
+
+# ---------- Alertas ----------
+with aba_alert:
+    mc = [m for m in periodo if m not in parciais]
+    m1 = mc[-1] if mc else mes_ref
+    m0 = lista_meses[lista_meses.index(m1) - 1] if lista_meses.index(m1) > 0 else None
+    st.caption(f"Comparação entre meses completos: {rotulo(m0, parciais) if m0 else '—'} → {rotulo(m1, parciais)}. "
+               f"Inatividade e \"nunca usou\" consideram a situação de hoje.")
+    atual = rm[rm["MES"] == m1].set_index("CHAVE")
+    antes = rm[rm["MES"] == m0].set_index("CHAVE") if m0 else atual.iloc[0:0]
+    base_a = atual.join(antes[["VOLUME_5MOD", "VOLUME_TOTAL"]].add_suffix("_ANT"), how="left").reset_index()
+    base_a["Aderência"] = aderencia_revenda(base_a)
+    base_a["Variação"] = (base_a["VOLUME_5MOD"] / base_a["VOLUME_5MOD_ANT"] - 1) * 100
+    cols_a = ["REVENDA", "MONTADORA", "MARCA", "UF", "REGIONAL"]
+    extra_a = {"REVENDA": "Revenda", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
+               "VOLUME_5MOD_ANT": st.column_config.NumberColumn(f"Volume {rotulo(m0, parciais) if m0 else ''}", format="%d"),
+               "VOLUME_5MOD": st.column_config.NumberColumn(f"Volume {rotulo(m1, parciais)}", format="%d"),
+               "Variação": st.column_config.NumberColumn(format="%+.0f%%"),
+               "Aderência": st.column_config.NumberColumn(format="%.0f%%"),
+               "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d"),
+               "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY"),
+               "DIAS_SEM_USO": st.column_config.NumberColumn("Dias sem uso", format="%d")}
+    alertas = {
+        "Deixou de usar": (base_a[(base_a["VOLUME_TOTAL_ANT"] > 0) & (base_a["VOLUME_TOTAL"] == 0)],
+                           cols_a + ["VOLUME_5MOD_ANT", "DATA_ULTIMO_ATENDIMENTO"]),
+        f"Queda de {QUEDA_FORTE:.0%} ou mais no volume": (
+            base_a[(base_a["VOLUME_5MOD_ANT"] >= VOLUME_MIN_QUEDA) & (base_a["VOLUME_5MOD"] > 0)
+                   & (base_a["Variação"] <= -QUEDA_FORTE * 100)].sort_values("Variação"),
+            cols_a + ["VOLUME_5MOD_ANT", "VOLUME_5MOD", "Variação"]),
+        f"Aderência abaixo de {META_ADERENCIA:.0%} (homologadas)": (
+            base_a[base_a["Aderência"] < META_ADERENCIA * 100].sort_values("Aderência"),
+            cols_a + ["PASSAGENS", "VOLUME_5MOD", "Aderência"]),
+        "Usa a ferramenta, mas sem passagens no DMS (homologadas)": (
+            base_a[base_a["HOMOLOGADA"] & (base_a["VOLUME_TOTAL"] > 0) & (base_a["PASSAGENS"] == 0)],
+            cols_a + ["VOLUME_5MOD"]),
+        f"Sem atendimento há {DIAS_INATIVA}+ dias": (
+            rev[(rev["ATIVA"] == "Sim") & (rev["DIAS_SEM_USO"] >= DIAS_INATIVA)].sort_values("DIAS_SEM_USO"),
+            cols_a + ["DATA_ULTIMO_ATENDIMENTO", "DIAS_SEM_USO"]),
+        "Ativas que nunca usaram": (
+            rev[(rev["ATIVA"] == "Sim") & rev["DATA_PRIMEIRO_ATENDIMENTO"].isna()], cols_a),
+    }
+    kpis([dict(t=t, v=num(len(df)), c=ALERTA if i < 2 else AZUL_ESCURO)
+          for i, (t, (df, _)) in enumerate(list(alertas.items())[:5])])
+    for i, (titulo, (df, cols)) in enumerate(alertas.items()):
+        with st.expander(f"{titulo}: {num(len(df))}"):
+            lista(df, cols, f"l_alerta_{i}", altura=420, extra=extra_a)
+
+# ---------- Revendas ----------
+with aba_lista:
+    tab = rk[["REVENDA", "MONTADORA", "MARCA", "CIDADE", "UF", "REGIONAL", "GESTOR", "ATIVA", "PASSAGENS",
+              "VOLUME_5MOD", "Aderência", "AMPLITUDE", "OS_MOBATO", "OS_DMS", "DATA_PRIMEIRO_ATENDIMENTO",
+              "DATA_ULTIMO_ATENDIMENTO", "DIAS_SEM_USO", "CHAVE"]]
+    with card("lista", f"Revendas do filtro em {rotulo(mes_ref, parciais)}", f"{num(len(tab))} revendas"):
+        lista(tab.sort_values("REVENDA"), tab.columns.tolist(), "l_todas", altura=560,
+              extra={"Aderência": COL_PCT_BARRA,
+                     "DATA_PRIMEIRO_ATENDIMENTO": st.column_config.DateColumn("1º atendimento", format="DD/MM/YYYY"),
+                     "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY")})
+        csv = tab.to_csv(index=False, sep=";", decimal=",", date_format="%d/%m/%Y")
+        st.download_button("Baixar CSV", csv.encode("utf-8-sig"), f"uso_{mes_ref}.csv", "text/csv")
