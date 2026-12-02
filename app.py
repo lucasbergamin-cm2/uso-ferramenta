@@ -235,9 +235,20 @@ def rotulo(mes: str, parciais: set) -> str:
 
 
 def reais(v: float) -> str:
+    """R$ compacto: R$ 10,4 bi / R$ 178,2 mi / R$ 54 mil."""
     if pd.isna(v):
         return "—"
-    return "R$ " + f"{v:,.0f}".replace(",", ".")
+    for lim, suf in ((1e9, "bi"), (1e6, "mi"), (1e3, "mil")):
+        if abs(v) >= lim:
+            return f"R$ {v / lim:,.1f} {suf}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"R$ {v:,.0f}".replace(",", ".")
+
+
+def legenda_direita(fig: go.Figure) -> go.Figure:
+    """Legenda vertical à direita: nomes longos não se sobrepõem."""
+    fig.update_layout(legend=dict(orientation="v", x=1.01, y=1, xanchor="left", yanchor="top"),
+                      margin=dict(r=10))
+    return fig
 
 
 def aderencia(df: pd.DataFrame) -> float:
@@ -503,12 +514,17 @@ with aba_geral:
                                    text=[f"{v:.0f}%" if pd.notna(v) else "" for v in evol["Aderência"]],
                                    textposition="top center", hovertemplate="%{y:.1f}%<extra></extra>"))
         fig.add_hline(y=META_ADERENCIA * 100, line_dash="dash", line_color=TINTA_SUAVE)
-        grafico(estilo(fig, 300, y_titulo="%"), "g_ader")
+        estilo(fig, 300, y_titulo="%")
+        fig.update_yaxes(range=[0, 100])
+        grafico(fig, "g_ader")
     with d, card("g_usando", "Revendas usando a ferramenta por mês", "Com pelo menos um registro em qualquer módulo"):
         grafico(barras(rot, evol["Com uso"].values, cor=CIANO, contorno=AZUL, y_titulo="Revendas"), "g_usando")
 
     with card("g_mod", "Volume por módulo e mês", "Registros no mês. * = mês parcial"):
+        todos_mod = st.toggle("Incluir módulos fora da aderência", value=False, key="tg_mod")
         uso_per = D["uso"][D["uso"]["CHAVE"].isin(rev["CHAVE"]) & D["uso"]["MES"].isin(periodo)]
+        if not todos_mod:
+            uso_per = uso_per[uso_per["MODULO"].isin(D["mod_ader"])]
         piv = uso_per.pivot_table(index="MES", columns="MODULO", values="QTD", aggfunc="sum").reindex(periodo).fillna(0)
         cores = [AZUL, CIANO, LIMA, LIMA_ESCURO, AZUL_ESCURO, "#9DB4BF", "#C9D6DD", "#E1E8EC"]
         fig = go.Figure()
@@ -516,7 +532,7 @@ with aba_geral:
             fig.add_bar(name=mod + ("" if mod in D["mod_ader"] else " (fora da aderência)"), x=rot, y=piv[mod],
                         marker_color=cores[i % len(cores)])
         fig.update_layout(barmode="stack")
-        grafico(estilo(fig, 360, legenda=True, y_titulo="Registros"), "g_mod")
+        grafico(legenda_direita(estilo(fig, 360, legenda=True, y_titulo="Registros")), "g_mod")
 
 # ---------- Montadoras e regionais ----------
 def tabela_grupo(col: str, chave_t: str) -> None:
@@ -548,6 +564,25 @@ with aba_mont:
             fig.update_traces(texttemplate="%{x:.0f}%")
             fig.add_vline(x=META_ADERENCIA * 100, line_dash="dash", line_color=TINTA_SUAVE)
             grafico(fig, "g_mont")
+    with card("m_mod", f"Uso de cada módulo por passagem em {rotulo(mes_ref, parciais)}",
+              "Registros do módulo ÷ passagens, nas homologadas com passagem no mês. Mostra em qual módulo "
+              "está a diferença entre as montadoras"):
+        hom_p = hom[hom["PASSAGENS"] > 0]
+        uso_ref = D["uso"][(D["uso"]["MES"] == mes_ref) & D["uso"]["MODULO"].isin(D["mod_ader"])
+                           & D["uso"]["CHAVE"].isin(hom_p["CHAVE"])].merge(hom_p[["CHAVE", "MONTADORA"]], on="CHAVE")
+        if hom_p.empty:
+            st.info("Nenhuma revenda homologada com passagens no mês.")
+        else:
+            por_mod = (uso_ref.pivot_table(index="MONTADORA", columns="MODULO", values="QTD", aggfunc="sum")
+                       .reindex(columns=D["mod_ader"]).fillna(0))
+            passagens_m = hom_p.groupby("MONTADORA")["PASSAGENS"].sum()
+            por_mod = por_mod.reindex(passagens_m.index).fillna(0).div(passagens_m, axis=0).mul(100)
+            por_mod["Aderência"] = por_mod.mean(axis=1)
+            por_mod = por_mod.sort_values("Aderência", ascending=False)
+            st.dataframe(por_mod.round(1).reset_index(), hide_index=True, key="t_mod_mont",
+                         column_config={c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100)
+                                        for c in list(D["mod_ader"]) + ["Aderência"]})
+
     with card("m_tab", "Por montadora", "Mês de referência; Δ comparado ao mês anterior"):
         tabela_grupo("MONTADORA", "t_mont")
     with card("m_evol", "Aderência por montadora ao longo do período", "Homologadas"):
@@ -678,7 +713,8 @@ with aba_comp:
                 "Taxa de aprovação": COL_PCT_BARRA,
                 **{c: st.column_config.NumberColumn(format="%d") for c in ("Orçamentos", "Aprovados", "Reprovados",
                                                                             "Pendentes")},
-                **{c: st.column_config.NumberColumn(format="R$ %.0f") for c in nomes.values() if c.startswith(("Peças", "Serviços"))}})
+                **{c: st.column_config.NumberColumn(c + " (R$)", format="localized") for c in nomes.values()
+                   if c.startswith(("Peças", "Serviços"))}})
 
         with card("c_mont", "Por montadora"):
             tabela_comp("MONTADORA", "t_comp_mont")
@@ -704,7 +740,7 @@ with aba_ent:
                 fig.add_bar(x=[rotulo(m, parciais) for m in periodo], y=pe[cat], name=cat,
                             marker_color=[AZUL, CIANO, LIMA, LIMA_ESCURO, AZUL_ESCURO, "#9DB4BF", "#C9D6DD"][i % 7])
             fig.update_layout(barmode="stack")
-            grafico(estilo(fig, 340, legenda=True, y_titulo="Execuções"), "g_ent")
+            grafico(legenda_direita(estilo(fig, 340, legenda=True, y_titulo="Execuções")), "g_ent")
         with card("e_rev", "Por revenda e categoria", "Execuções no período"):
             pr = ent.pivot_table(index=["REVENDA", "MARCA", "UF"], columns="CATEGORIA", values="QTD",
                                  aggfunc="sum").fillna(0).astype(int)
@@ -723,6 +759,8 @@ with aba_alert:
     antes = rm[rm["MES"] == m0].set_index("CHAVE") if m0 else atual.iloc[0:0]
     base_a = atual.join(antes[["VOLUME_5MOD", "VOLUME_TOTAL"]].add_suffix("_ANT"), how="left").reset_index()
     base_a["Aderência"] = aderencia_revenda(base_a)
+    # passagens "descobertas": quantas passagens deixaram de ter os módulos — prioriza as revendas maiores
+    base_a["Passagens descobertas"] = (base_a["PASSAGENS"] * (1 - base_a["Aderência"].clip(upper=100) / 100)).round()
     base_a["Variação"] = (base_a["VOLUME_5MOD"] / base_a["VOLUME_5MOD_ANT"] - 1) * 100
     cols_a = ["REVENDA", "MONTADORA", "MARCA", "UF", "REGIONAL"]
     extra_a = {"REVENDA": "Revenda", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
@@ -732,7 +770,8 @@ with aba_alert:
                "Aderência": st.column_config.NumberColumn(format="%.0f%%"),
                "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d"),
                "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY"),
-               "DIAS_SEM_USO": st.column_config.NumberColumn("Dias sem uso", format="%d")}
+               "DIAS_SEM_USO": st.column_config.NumberColumn("Dias sem uso", format="%d"),
+               "Passagens descobertas": st.column_config.NumberColumn(format="%d")}
     alertas = {
         "Deixou de usar": (base_a[(base_a["VOLUME_TOTAL_ANT"] > 0) & (base_a["VOLUME_TOTAL"] == 0)],
                            cols_a + ["VOLUME_5MOD_ANT", "DATA_ULTIMO_ATENDIMENTO"]),
@@ -741,8 +780,8 @@ with aba_alert:
                    & (base_a["Variação"] <= -QUEDA_FORTE * 100)].sort_values("Variação"),
             cols_a + ["VOLUME_5MOD_ANT", "VOLUME_5MOD", "Variação"]),
         f"Aderência abaixo de {META_ADERENCIA:.0%} (homologadas)": (
-            base_a[base_a["Aderência"] < META_ADERENCIA * 100].sort_values("Aderência"),
-            cols_a + ["PASSAGENS", "VOLUME_5MOD", "Aderência"]),
+            base_a[base_a["Aderência"] < META_ADERENCIA * 100].sort_values("Passagens descobertas", ascending=False),
+            cols_a + ["PASSAGENS", "VOLUME_5MOD", "Aderência", "Passagens descobertas"]),
         "Usa a ferramenta, mas sem passagens no DMS (homologadas)": (
             base_a[base_a["HOMOLOGADA"] & (base_a["VOLUME_TOTAL"] > 0) & (base_a["PASSAGENS"] == 0)],
             cols_a + ["VOLUME_5MOD"]),
