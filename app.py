@@ -674,8 +674,12 @@ with aba_comp:
     if comp.empty:
         st.info("Nenhum orçamento complementar no período e filtros escolhidos.")
     else:
+        descartados = int(comp["ITENS_DESCARTADOS"].sum()) if "ITENS_DESCARTADOS" in comp.columns else 0
         tot = comp[COLS_COMP].sum()
         val = lambda s: tot[f"PECA_{s}"] + tot[f"SERVICO_{s}"]  # noqa: E731
+        if descartados:
+            st.caption(f"{num(descartados)} itens com valor de preenchimento inválido (ex.: 999 horas a R$ 99.999/h) "
+                       "ficaram fora das somas.")
         st.caption(f"Período: {rotulo(periodo[0], parciais)} a {rotulo(periodo[-1], parciais)}. Valores com desconto. "
                    "Aprovação: aceite do cliente (aprovado, reprovado ou ainda pendente).")
         kpis([
