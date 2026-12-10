@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from matplotlib.colors import LinearSegmentedColormap
 
 import relatorio_uso
 
@@ -33,6 +34,7 @@ MONTADORA_HOMOLOGADA = {
     "CHEVROLET": "GM", "CADILLAC": "GM",
 }
 NAO_HOMOLOGADA = "Não homologada"
+MAPA_CORES = LinearSegmentedColormap.from_list("mobato", ["#F4F7F9", "#078CA9"])  # heatmap: branco até o azul
 REGIAO_POR_UF = {
     **dict.fromkeys(["AC", "AP", "AM", "PA", "RO", "RR", "TO"], "Norte"),
     **dict.fromkeys(["AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"], "Nordeste"),
@@ -439,6 +441,17 @@ def barras(x, y, cor=AZUL, horizontal=False, fmt="%{y:,.0f}", y_titulo=None, alt
     return fig
 
 
+def calor_fig(tab: pd.DataFrame, x: list, altura: int | None = None) -> go.Figure:
+    """Heatmap em % (0 a 100), branco até o azul, com o valor escrito na célula."""
+    z = tab.values.astype(float)
+    fig = go.Figure(go.Heatmap(
+        z=z, x=x, y=list(tab.index), zmin=0, zmax=100, colorscale=[[0, "#F4F7F9"], [1, AZUL]], showscale=False,
+        text=[[("" if np.isnan(v) else f"{v:.0f}%") for v in linha] for linha in z], texttemplate="%{text}",
+        hovertemplate="%{y} · %{x}: %{z:.1f}%<extra></extra>", xgap=2, ygap=2))
+    fig.update_yaxes(autorange="reversed")
+    return estilo(fig, altura or 60 + 42 * len(tab))
+
+
 def grafico(fig: go.Figure, chave: str) -> None:
     st.plotly_chart(fig, key=chave, config={"displayModeBar": False})
 
@@ -557,11 +570,10 @@ with aba_geral:
              else f"{r['Amplitude média']:.1f}".replace(".", ","), c=AZUL_ESCURO),
         dict(t="OS via Mobato ÷ OS do DMS", v=pct(r["OS Mobato ÷ DMS"] / 100), c=AZUL),
     ])
-    st.caption(f"Aderência = volume dos {N_MOD} módulos ({', '.join(D['mod_ader'])}) ÷ (passagens × {N_MOD}), "
-               "só nas marcas homologadas e nas revendas com passagem no DMS no mês. 100% = os "
-               f"{N_MOD} módulos usados em toda passagem. Cada módulo conta no máximo uma vez por passagem: "
-               "registros acima disso não entram, então a aderência nunca passa de 100% (ver alerta "
-               "\"Registros acima das passagens\").")
+    st.caption(f"Aderência = uso dos {N_MOD} módulos ({', '.join(D['mod_ader'])}) ÷ (passagens × {N_MOD}), "
+               "só nas marcas homologadas e nas revendas com passagem no DMS no mês. Cada módulo conta uma vez "
+               "por atendimento (um checklist, um orçamento, uma entrega) e no máximo uma vez por passagem, então "
+               f"a aderência vai de 0% a 100% (100% = os {N_MOD} módulos em toda passagem).")
 
     evol = resumo_por(rm_per, "MES").reindex(periodo)
     rot = [rotulo(m, parciais) for m in periodo]
@@ -577,7 +589,17 @@ with aba_geral:
     with d, card("g_usando", "Revendas usando a ferramenta por mês", "Com pelo menos um registro em qualquer módulo"):
         grafico(barras(rot, evol["Com uso"].values, cor=CIANO, contorno=AZUL, y_titulo="Revendas"), "g_usando")
 
-    with card("g_mod", "Volume por módulo e mês", "Registros no mês. * = mês parcial"):
+    with card("g_calor", "Uso de cada módulo por mês",
+              "% das passagens em que o módulo foi usado (um por atendimento), homologadas. * = mês parcial"):
+        uso_ader = D["uso"][D["uso"]["CHAVE"].isin(rev["CHAVE"]) & D["uso"]["MES"].isin(periodo)
+                            & D["uso"]["MODULO"].isin(D["mod_ader"])]
+        calor = relatorio_uso.modulos_por_mes(uso_ader, rm_per, D["mod_ader"], periodo)
+        if calor.isna().all().all():
+            st.info("Nenhuma revenda homologada com passagens no período.")
+        else:
+            grafico(calor_fig(calor, rot), "g_calor")
+
+    with card("g_mod", "Volume por módulo e mês", "Atendimentos com o módulo no mês. * = mês parcial"):
         todos_mod = st.toggle("Incluir módulos fora da aderência", value=False, key="tg_mod")
         uso_per = D["uso"][D["uso"]["CHAVE"].isin(rev["CHAVE"]) & D["uso"]["MES"].isin(periodo)]
         if not todos_mod:
@@ -589,7 +611,7 @@ with aba_geral:
             fig.add_bar(name=mod + ("" if mod in D["mod_ader"] else " (fora da aderência)"), x=rot, y=piv[mod],
                         marker_color=cores[i % len(cores)])
         fig.update_layout(barmode="stack")
-        grafico(legenda_direita(estilo(fig, 360, legenda=True, y_titulo="Registros")), "g_mod")
+        grafico(legenda_direita(estilo(fig, 360, legenda=True, y_titulo="Atendimentos")), "g_mod")
 
 # ---------- Montadoras e regionais ----------
 def tabela_grupo(col: str, chave_t: str) -> None:
@@ -694,16 +716,24 @@ with aba_rev:
                  else f"{info['DATA_ULTIMO_ATENDIMENTO']:%d/%m/%Y}", c=AZUL),
         ])
         e, d = st.columns([3, 2], gap="medium")
-        with e, card("rv_heat", "Uso por módulo e mês", "Registros; células vazias = sem uso"):
-            u = D["uso"][D["uso"]["CHAVE"] == escolha].pivot_table(index="MODULO", columns="MES", values="QTD",
-                                                                    aggfunc="sum")
-            u = u.reindex(index=D["ordem_mod"], columns=lista_meses).fillna(0)
-            fig = go.Figure(go.Heatmap(
-                z=u.values, x=[rotulo(m, parciais) for m in lista_meses], y=u.index,
-                colorscale=[[0, "#F4F7F9"], [0.0001, "#D6EEF3"], [1, AZUL]], showscale=False,
-                text=u.values.astype(int), texttemplate="%{text}", hovertemplate="%{y} · %{x}: %{z}<extra></extra>"))
-            fig.update_yaxes(autorange="reversed")
-            grafico(estilo(fig, 330), "g_heat")
+        rm_rev = rm[rm["CHAVE"] == escolha]
+        if info["HOMOLOGADA"] and rm_rev["PASSAGENS"].sum() > 0:
+            with e, card("rv_heat", "Uso de cada módulo por mês",
+                         "% das passagens do mês em que o módulo foi usado (um por atendimento)"):
+                u_rev = D["uso"][(D["uso"]["CHAVE"] == escolha) & D["uso"]["MODULO"].isin(D["mod_ader"])]
+                calor_rev = relatorio_uso.modulos_por_mes(u_rev, rm_rev, D["mod_ader"], lista_meses)
+                grafico(calor_fig(calor_rev, [rotulo(m, parciais) for m in lista_meses], altura=330), "g_heat")
+        else:
+            with e, card("rv_heat", "Uso por módulo e mês", "Atendimentos com o módulo; marca sem aderência calculada"):
+                u = D["uso"][D["uso"]["CHAVE"] == escolha].pivot_table(index="MODULO", columns="MES", values="QTD",
+                                                                        aggfunc="sum")
+                u = u.reindex(index=D["ordem_mod"], columns=lista_meses).fillna(0)
+                fig = go.Figure(go.Heatmap(
+                    z=u.values, x=[rotulo(m, parciais) for m in lista_meses], y=u.index,
+                    colorscale=[[0, "#F4F7F9"], [0.0001, "#D6EEF3"], [1, AZUL]], showscale=False,
+                    text=u.values.astype(int), texttemplate="%{text}", hovertemplate="%{y} · %{x}: %{z}<extra></extra>"))
+                fig.update_yaxes(autorange="reversed")
+                grafico(estilo(fig, 330), "g_heat")
         with d, card("rv_ader", "Aderência e passagens por mês"):
             a_hist = (hist["VOL_ADER"] / (hist["PASSAGENS"] * N_MOD) * 100).where(hist["PASSAGENS"] > 0)
             fig = go.Figure()
@@ -732,6 +762,26 @@ with aba_rev:
                      "OS_MOBATO": st.column_config.NumberColumn("OS Mobato", format="%d"),
                      "OS_DMS": st.column_config.NumberColumn("OS DMS", format="%d"),
                      "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY")})
+
+    with card("rv_mapa", f"Mapa de uso por módulo em {rotulo(mes_ref, parciais)}",
+              "% das passagens em que cada módulo foi usado (um por atendimento); quanto mais escuro, maior o uso. "
+              "Só marcas homologadas com passagem no mês. Também sai no relatório PDF"):
+        u_ref = D["uso"][(D["uso"]["MES"] == mes_ref) & D["uso"]["CHAVE"].isin(rev["CHAVE"])
+                         & D["uso"]["MODULO"].isin(D["mod_ader"])]
+        mapa = relatorio_uso.mapa_modulos(u_ref, ref, D["mod_ader"])
+        if mapa.empty:
+            st.info("Nenhuma revenda homologada com passagens no mês.")
+        else:
+            info_rev = rev.set_index("CHAVE")[["REVENDA", "MARCA", "UF"]]
+            mapa = (info_rev.join(mapa, how="inner").sort_values("PASSAGENS", ascending=False)
+                    .rename(columns={"REVENDA": "Revenda", "MARCA": "Marca", "PASSAGENS": "Passagens"}))
+            mapa = mapa[["Revenda", "Marca", "UF", "Passagens"] + D["mod_ader"] + ["Aderência"]].reset_index(drop=True)
+            cols_pct = D["mod_ader"] + ["Aderência"]
+            estilo_mapa = (mapa.style
+                           .background_gradient(cmap=MAPA_CORES, vmin=0, vmax=100, subset=cols_pct)
+                           .format("{:.0f}%", subset=cols_pct, na_rep="—")
+                           .format(num, subset=["Passagens"]))
+            st.dataframe(estilo_mapa, hide_index=True, key="t_mapa", height=min(560, 38 + 35 * len(mapa)))
 
 # ---------- Orçamento complementar ----------
 with aba_comp:
