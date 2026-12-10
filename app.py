@@ -8,6 +8,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import relatorio_uso
+
 st.set_page_config(page_title="Uso da ferramenta", page_icon="📊", layout="wide")
 
 # =============================================================================
@@ -519,8 +521,8 @@ st.markdown(
     unsafe_allow_html=True)
 
 abas = st.tabs(["Visão geral", "Montadoras e regionais", "Por revenda", "Orçamento complementar",
-                "Entrega impecável", "Alertas", "Revendas"])
-aba_geral, aba_mont, aba_rev, aba_comp, aba_ent, aba_alert, aba_lista = abas
+                "Entrega impecável", "Alertas", "Revendas", "Relatório PDF"])
+aba_geral, aba_mont, aba_rev, aba_comp, aba_ent, aba_alert, aba_lista, aba_pdf = abas
 
 # ---------- Visão geral ----------
 with aba_geral:
@@ -863,3 +865,59 @@ with aba_lista:
                      "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY")})
         csv = tab.to_csv(index=False, sep=";", decimal=",", date_format="%d/%m/%Y")
         st.download_button("Baixar CSV", csv.encode("utf-8-sig"), f"uso_{mes_ref}.csv", "text/csv")
+
+
+# ---------- Relatório PDF ----------
+with aba_pdf:
+    with card("pdf", "Relatório em PDF",
+              f"Usa o período ({rotulo(periodo[0], parciais)} a {rotulo(periodo[-1], parciais)}) e todos os filtros "
+              "da barra lateral. Não traz regional, gestor, alertas internos nem valores ainda em validação"):
+        nomes_sel = lambda col: sorted(rev[col].dropna().unique())  # noqa: E731
+        if selecoes.get("CHAVE"):
+            padrao = ", ".join(nomes_sel("REVENDA")[:3]) + ("…" if len(selecoes["CHAVE"]) > 3 else "")
+        elif selecoes.get("GRUPO"):
+            padrao = ", ".join(selecoes["GRUPO"])
+        elif selecoes.get("MONTADORA") or selecoes.get("MARCA"):
+            padrao = ", ".join(selecoes.get("MONTADORA") or selecoes.get("MARCA"))
+        else:
+            padrao = "Todas as revendas"
+        titulo_pdf = st.text_input("Título do relatório", value=padrao, max_chars=80,
+                                   help="Aparece na capa e no rodapé. Ex.: o nome da montadora ou do grupo.")
+        c1, c2, c3 = st.columns(3)
+        modo_rev = c1.selectbox("Tabela de revendas", ["Todas", "30 com mais passagens", "Não incluir"])
+        inc_comp = c2.checkbox("Incluir orçamento complementar", value=False,
+                               help="Ainda em validação. Entram só quantidade, taxa de aprovação e valor aprovado.")
+        inc_ent = c3.checkbox("Incluir entrega impecável", value=False,
+                              help="Ainda em validação. Checklists de entrega das marcas Stellantis.")
+        rotulos_filtro = {"MONTADORA": "Montadora", "MARCA": "Marca", "REGIAO": "Região", "REGIONAL": "Regional",
+                          "UF": "UF", "GRUPO": "Grupo"}
+        partes = [f"{r}: {', '.join(map(str, selecoes[c]))}" for c, r in rotulos_filtro.items() if selecoes.get(c)]
+        if selecoes.get("CHAVE"):
+            partes.append(f"Revendas: {', '.join(nomes_sel('REVENDA'))}")
+        filtros_txt = (" · ".join(partes) or "Todas as revendas") + (" · só revendas ativas" if so_ativas else "")
+        st.caption("Filtros que entram na capa: " + filtros_txt)
+
+        chave_pdf = (titulo_pdf, tuple(periodo), hash(tuple(sorted(rev["CHAVE"]))), modo_rev, inc_comp, inc_ent)
+        if st.button("Gerar PDF", type="primary"):
+            n = len(periodo)
+            i0 = lista_meses.index(periodo[0])
+            periodo_ant = lista_meses[i0 - n:i0] if i0 >= n else []
+            uso_pdf = D["uso"][D["uso"]["CHAVE"].isin(rev["CHAVE"]) & D["uso"]["MES"].isin(periodo)
+                               & D["uso"]["MODULO"].isin(D["mod_ader"])]
+            comp_pdf = ent_pdf = None
+            if inc_comp and not D["comp"].empty:
+                comp_pdf = D["comp"][D["comp"]["CHAVE"].isin(rev["CHAVE"]) & D["comp"]["MES"].isin(periodo)]
+            if inc_ent and not D["ent"].empty:
+                ent_pdf = D["ent"][D["ent"]["CHAVE"].isin(rev["CHAVE"]) & D["ent"]["MES"].isin(periodo)]
+            with st.spinner("Montando o relatório…"):
+                st.session_state.pdf_uso = (chave_pdf, relatorio_uso.gerar_pdf(
+                    rm_per, rm[rm["MES"].isin(periodo_ant)] if periodo_ant else None, uso_pdf,
+                    n_revendas=len(rev), n_revendas_ant=len(rev), mod_ader=D["mod_ader"], periodo=periodo,
+                    parciais=parciais, titulo=titulo_pdf or "Uso da ferramenta", filtros=filtros_txt,
+                    gerado_em=agora(), logo=LOGO,
+                    revendas_top={"Todas": 0, "30 com mais passagens": 30, "Não incluir": None}[modo_rev],
+                    comp=comp_pdf, ent=ent_pdf))
+        if st.session_state.get("pdf_uso", (None,))[0] == chave_pdf:
+            nome = "".join(ch if ch.isalnum() else "_" for ch in (titulo_pdf or "uso")).strip("_")
+            st.download_button("Baixar PDF", st.session_state.pdf_uso[1], type="primary", mime="application/pdf",
+                               file_name=f"Uso_{nome}_{periodo[0]}_{periodo[-1]}.pdf")
