@@ -729,7 +729,6 @@ with aba_comp:
             dict(t="Orçamentos complementares", v=num(tot["QTD_OC"])),
             dict(t="Taxa de aprovação", v=pct(razao(tot["QTD_OC_APROVADO"], tot["QTD_OC_APROVADO"] + tot["QTD_OC_REPROVADO"])),
                  c=LIMA, d=(f"{num(tot['QTD_OC_PENDENTE'])} pendentes", "")),
-            dict(t="Valor gerado", v=reais(val("GERADO")), c=AZUL_ESCURO),
             dict(t="Valor aprovado", v=reais(val("APROVADO")), c=LIMA_ESCURO,
                  d=(f"peças {reais(tot['PECA_APROVADO'])} · serviços {reais(tot['SERVICO_APROVADO'])}", "")),
             dict(t="Valor reprovado", v=reais(val("REPROVADO")), c=ALERTA,
@@ -746,14 +745,15 @@ with aba_comp:
             grafico(estilo(fig, 320, legenda=True, y_titulo="R$"), "g_comp_mes")
 
         def tabela_comp(col: str, chave_t: str, top: int | None = None) -> None:
-            t = comp.groupby(col)[COLS_COMP].sum()
+            # "gerado" fica fora até o valor ser validado (soma de R$ 1 bi no período não confere)
+            t = comp.groupby(col)[[c for c in COLS_COMP if not c.endswith("_GERADO")]].sum()
             t["Taxa de aprovação"] = (t["QTD_OC_APROVADO"] / (t["QTD_OC_APROVADO"] + t["QTD_OC_REPROVADO"]) * 100)
-            t = t.sort_values("PECA_GERADO", ascending=False)
+            t = t.sort_values("PECA_APROVADO", ascending=False)
             t = t.head(top) if top else t
             nomes = {"QTD_OC": "Orçamentos", "QTD_OC_APROVADO": "Aprovados", "QTD_OC_REPROVADO": "Reprovados",
-                     "QTD_OC_PENDENTE": "Pendentes", "PECA_GERADO": "Peças gerado", "PECA_APROVADO": "Peças aprovado",
+                     "QTD_OC_PENDENTE": "Pendentes", "PECA_APROVADO": "Peças aprovado",
                      "PECA_REPROVADO": "Peças reprovado", "PECA_PENDENTE": "Peças pendente",
-                     "SERVICO_GERADO": "Serviços gerado", "SERVICO_APROVADO": "Serviços aprovado",
+                     "SERVICO_APROVADO": "Serviços aprovado",
                      "SERVICO_REPROVADO": "Serviços reprovado", "SERVICO_PENDENTE": "Serviços pendente"}
             t = t.rename(columns=nomes).reset_index()
             st.dataframe(t, hide_index=True, key=chave_t, height=min(520, 38 + 35 * len(t)), column_config={
@@ -765,7 +765,7 @@ with aba_comp:
 
         with card("c_mont", "Por montadora"):
             tabela_comp("MONTADORA", "t_comp_mont")
-        with card("c_rev", "Por revenda", "Ordenado pelo valor de peças gerado"):
+        with card("c_rev", "Por revenda", "Ordenado pelo valor de peças aprovado"):
             tabela_comp("REVENDA", "t_comp_rev")
 
 # ---------- Entrega impecável ----------
