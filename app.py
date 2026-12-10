@@ -31,6 +31,13 @@ MONTADORA_HOMOLOGADA = {
     "CHEVROLET": "GM", "CADILLAC": "GM",
 }
 NAO_HOMOLOGADA = "Não homologada"
+REGIAO_POR_UF = {
+    **dict.fromkeys(["AC", "AP", "AM", "PA", "RO", "RR", "TO"], "Norte"),
+    **dict.fromkeys(["AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"], "Nordeste"),
+    **dict.fromkeys(["DF", "GO", "MS", "MT"], "Centro-Oeste"),
+    **dict.fromkeys(["ES", "MG", "RJ", "SP"], "Sudeste"),
+    **dict.fromkeys(["PR", "RS", "SC"], "Sul"),
+}
 META_ADERENCIA = 0.5      # aderência abaixo disso entra no alerta
 QUEDA_FORTE = 0.3         # queda de volume a partir disso (mês completo contra o anterior)
 VOLUME_MIN_QUEDA = 20     # só avalia queda de quem tinha pelo menos esse volume no mês anterior
@@ -120,6 +127,14 @@ div[class*="st-key-card_"] {{ background: #fff; border-radius: 12px; padding: 16
           box-shadow: {SOMBRA}; border-top: 5px solid {AZUL}; }}
 .login h1 {{ font-size: 26px; margin: 0 0 6px; padding: 0; color: {TINTA}; }}
 .login p {{ color: {TINTA_SUAVE}; margin: 0; }}
+/* Seta do expander: o Streamlit desenha com a fonte de ícones; se ela não carrega, aparece o texto
+   "keyboard_arrow_right" por cima do título. Troca por uma seta desenhada em CSS. */
+[data-testid="stExpander"] summary [data-testid="stIconMaterial"] {{ font-size: 0 !important; width: 1.1rem;
+    display: inline-flex; justify-content: center; overflow: hidden; }}
+[data-testid="stExpander"] summary [data-testid="stIconMaterial"]::before {{ content: ""; width: 7px; height: 7px;
+    border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg);
+    transition: transform .15s; }}
+[data-testid="stExpander"] details[open] > summary [data-testid="stIconMaterial"]::before {{ transform: rotate(45deg); }}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -191,6 +206,11 @@ def preparar(d: dict) -> dict:
         rev[c] = para_data(rev[c].replace("", np.nan))
     rev["DIAS_SEM_USO"] = (agora().normalize() - rev["DATA_ULTIMO_ATENDIMENTO"]).dt.days
     rev["REVENDA"] = rev["NOME_FANTASIA"].where(rev["NOME_FANTASIA"] != "", rev["RAZAO_SOCIAL"])
+    # NOME_GRUPO vem do pipeline novo; enquanto a planilha não for recarregada, usa o id do grupo
+    id_grupo = rev.get("ID_GRUPO", pd.Series("", index=rev.index)).astype(str)
+    rev["GRUPO"] = rev.get("NOME_GRUPO", pd.Series("", index=rev.index)).fillna("").astype(str).str.strip()
+    rev["GRUPO"] = rev["GRUPO"].where(rev["GRUPO"] != "", "Grupo " + id_grupo)
+    rev["REGIAO"] = rev["UF"].map(REGIAO_POR_UF).fillna("Sem UF")
 
     for nome in ["uso_mensal", "passagens_mensal", "complementar_mensal", "entrega_impecavel_mensal"]:
         df = d[nome]
@@ -219,7 +239,12 @@ def preparar(d: dict) -> dict:
     pas = d["passagens_mensal"]
     if not pas.empty:
         rm = rm.merge(pas[["CHAVE", "MES", "PASSAGENS", "OS_DMS", "OS_MOBATO"]], on=["CHAVE", "MES"], how="left")
-    for c in ["VOLUME_5MOD", "AMPLITUDE", "VOLUME_TOTAL", "PASSAGENS", "OS_DMS", "OS_MOBATO"]:
+        # Para a aderência, cada módulo conta no máximo uma vez por passagem: min(registros do módulo, passagens).
+        # Assim a aderência nunca passa de 100%, mesmo com checklist repetido ou passagem faltando no DMS.
+        lim = ader.merge(pas[["CHAVE", "MES", "PASSAGENS"]], on=["CHAVE", "MES"], how="left")
+        lim["QTD_LIM"] = np.minimum(lim["QTD"], pd.to_numeric(lim["PASSAGENS"], errors="coerce").fillna(0))
+        rm = rm.join(lim.groupby(["CHAVE", "MES"])["QTD_LIM"].sum().rename("VOL_ADER"), on=["CHAVE", "MES"])
+    for c in ["VOLUME_5MOD", "VOL_ADER", "AMPLITUDE", "VOLUME_TOTAL", "PASSAGENS", "OS_DMS", "OS_MOBATO"]:
         rm[c] = rm.get(c, 0)
         rm[c] = pd.to_numeric(rm[c], errors="coerce").fillna(0)
     return {"rev": rev, "rm": rm, "uso": uso, "comp": d["complementar_mensal"], "ent": d["entrega_impecavel_mensal"],
@@ -252,14 +277,14 @@ def legenda_direita(fig: go.Figure) -> go.Figure:
 
 
 def aderencia(df: pd.DataFrame) -> float:
-    """Volume dos módulos de aderência ÷ (passagens × nº de módulos), só homologadas com passagem no mês."""
+    """Volume dos módulos (limitado às passagens) ÷ (passagens × nº de módulos), homologadas com passagem no mês."""
     base = df[df["HOMOLOGADA"] & (df["PASSAGENS"] > 0)]
-    return razao(base["VOLUME_5MOD"].sum(), base["PASSAGENS"].sum() * N_MOD)
+    return razao(base["VOL_ADER"].sum(), base["PASSAGENS"].sum() * N_MOD)
 
 
 def mod_por_passagem(df: pd.DataFrame) -> float:
     base = df[df["HOMOLOGADA"] & (df["PASSAGENS"] > 0)]
-    return razao(base["VOLUME_5MOD"].sum(), base["PASSAGENS"].sum())
+    return razao(base["VOL_ADER"].sum(), base["PASSAGENS"].sum())
 
 
 def resumo_grupo(g: pd.DataFrame) -> pd.Series:
@@ -277,7 +302,7 @@ def resumo_grupo(g: pd.DataFrame) -> pd.Series:
 
 
 def aderencia_revenda(df: pd.DataFrame) -> pd.Series:
-    a = df["VOLUME_5MOD"] / (df["PASSAGENS"] * N_MOD) * 100
+    a = df["VOL_ADER"] / (df["PASSAGENS"] * N_MOD) * 100
     return a.where(df["HOMOLOGADA"] & (df["PASSAGENS"] > 0))
 
 
@@ -452,11 +477,20 @@ with st.sidebar:
     def multi(rotulo_f: str, coluna: str, base: pd.DataFrame) -> list:
         return st.multiselect(rotulo_f, sorted(base[coluna].dropna().unique()), placeholder="Todas")
 
+    # Cada filtro só oferece as opções que sobram depois dos anteriores
     base_f = rev_todas[rev_todas["ATIVA"] == "Sim"] if so_ativas else rev_todas
-    f_mont = multi("Montadora", "MONTADORA", base_f)
-    f_marca = multi("Marca", "MARCA", base_f[base_f["MONTADORA"].isin(f_mont)] if f_mont else base_f)
-    f_reg = multi("Regional", "REGIONAL", base_f)
-    f_uf = multi("UF", "UF", base_f)
+    filtrada = base_f
+    selecoes = {}
+    for rotulo_f, coluna in (("Montadora", "MONTADORA"), ("Marca", "MARCA"), ("Região", "REGIAO"),
+                             ("Regional", "REGIONAL"), ("UF", "UF"), ("Grupo", "GRUPO")):
+        selecoes[coluna] = multi(rotulo_f, coluna, filtrada)
+        if selecoes[coluna]:
+            filtrada = filtrada[filtrada[coluna].isin(selecoes[coluna])]
+    rotulos = filtrada["REVENDA"] + " (" + filtrada["CIDADE"] + "/" + filtrada["UF"] + ")"
+    rotulos = rotulos.where(~rotulos.duplicated(keep=False), rotulos + " · " + filtrada["CHAVE"])  # homônimas
+    chave_por_rotulo = dict(zip(rotulos, filtrada["CHAVE"]))
+    escolhidas = st.multiselect("Revenda", sorted(chave_por_rotulo), placeholder="Todas")
+    selecoes["CHAVE"] = [chave_por_rotulo[r] for r in escolhidas]
     st.divider()
     if st.button("Recarregar dados", use_container_width=True):
         carregar.clear()
@@ -464,10 +498,10 @@ with st.sidebar:
     st.button("Sair", on_click=st.logout, use_container_width=True)
 
 rev = base_f
-for col, sel in (("MONTADORA", f_mont), ("MARCA", f_marca), ("REGIONAL", f_reg), ("UF", f_uf)):
+for col, sel in selecoes.items():
     if sel:
         rev = rev[rev[col].isin(sel)]
-atrib = ["CHAVE", "REVENDA", "MONTADORA", "MARCA", "CIDADE", "UF", "REGIONAL", "GESTOR", "HOMOLOGADA", "ATIVA",
+atrib = ["CHAVE", "REVENDA", "GRUPO", "REGIAO", "MONTADORA", "MARCA", "CIDADE", "UF", "REGIONAL", "GESTOR", "HOMOLOGADA", "ATIVA",
          "DATA_PRIMEIRO_ATENDIMENTO", "DATA_ULTIMO_ATENDIMENTO", "DIAS_SEM_USO"]
 rm = rm_todas[rm_todas["CHAVE"].isin(rev["CHAVE"])].merge(rev[atrib], on="CHAVE")
 periodo = lista_meses[lista_meses.index(ini_m):lista_meses.index(fim_m) + 1]
@@ -504,7 +538,9 @@ with aba_geral:
     ])
     st.caption(f"Aderência = volume dos {N_MOD} módulos ({', '.join(D['mod_ader'])}) ÷ (passagens × {N_MOD}), "
                "só nas marcas homologadas e nas revendas com passagem no DMS no mês. 100% = os "
-               f"{N_MOD} módulos usados em toda passagem.")
+               f"{N_MOD} módulos usados em toda passagem. Cada módulo conta no máximo uma vez por passagem: "
+               "registros acima disso não entram, então a aderência nunca passa de 100% (ver alerta "
+               "\"Registros acima das passagens\").")
 
     evol = rm_per.groupby("MES").apply(resumo_grupo, include_groups=False).reindex(periodo)
     rot = [rotulo(m, parciais) for m in periodo]
@@ -565,11 +601,13 @@ with aba_mont:
             fig.add_vline(x=META_ADERENCIA * 100, line_dash="dash", line_color=TINTA_SUAVE)
             grafico(fig, "g_mont")
     with card("m_mod", f"Uso de cada módulo por passagem em {rotulo(mes_ref, parciais)}",
-              "Registros do módulo ÷ passagens, nas homologadas com passagem no mês. Mostra em qual módulo "
+              "Registros do módulo (até 1 por passagem) ÷ passagens, nas homologadas com passagem no mês. Mostra em qual módulo "
               "está a diferença entre as montadoras"):
         hom_p = hom[hom["PASSAGENS"] > 0]
         uso_ref = D["uso"][(D["uso"]["MES"] == mes_ref) & D["uso"]["MODULO"].isin(D["mod_ader"])
-                           & D["uso"]["CHAVE"].isin(hom_p["CHAVE"])].merge(hom_p[["CHAVE", "MONTADORA"]], on="CHAVE")
+                           & D["uso"]["CHAVE"].isin(hom_p["CHAVE"])].merge(hom_p[["CHAVE", "MONTADORA", "PASSAGENS"]],
+                                                                           on="CHAVE")
+        uso_ref["QTD"] = np.minimum(uso_ref["QTD"], uso_ref["PASSAGENS"])  # no máximo 1 registro por passagem
         if hom_p.empty:
             st.info("Nenhuma revenda homologada com passagens no mês.")
         else:
@@ -596,6 +634,10 @@ with aba_mont:
         grafico(estilo(fig, 340, legenda=True, y_titulo="%"), "g_mont_evol")
     with card("r_tab", "Por regional", "Regional da carteira da revenda (UF e cidade)"):
         tabela_grupo("REGIONAL", "t_reg")
+    with card("rg_tab", "Por região", "Região do país pela UF da revenda"):
+        tabela_grupo("REGIAO", "t_regiao")
+    with card("gr_tab", "Por grupo", "Grupos econômicos do filtro"):
+        tabela_grupo("GRUPO", "t_grupo")
     with card("ma_tab", "Por marca", "Todas as marcas do filtro"):
         tabela_grupo("MARCA", "t_marca")
 
@@ -639,7 +681,7 @@ with aba_rev:
             fig.update_yaxes(autorange="reversed")
             grafico(estilo(fig, 330), "g_heat")
         with d, card("rv_ader", "Aderência e passagens por mês"):
-            a_hist = (hist["VOLUME_5MOD"] / (hist["PASSAGENS"] * N_MOD) * 100).where(hist["PASSAGENS"] > 0)
+            a_hist = (hist["VOL_ADER"] / (hist["PASSAGENS"] * N_MOD) * 100).where(hist["PASSAGENS"] > 0)
             fig = go.Figure()
             fig.add_bar(x=[rotulo(m, parciais) for m in lista_meses], y=hist["PASSAGENS"], name="Passagens",
                         marker_color="#D6EEF3")
@@ -653,10 +695,11 @@ with aba_rev:
     with card("rv_rank", f"Revendas em {rotulo(mes_ref, parciais)}", "Da menor para a maior aderência; "
               "marcas não homologadas ficam sem aderência"):
         lista(rk.sort_values(["Aderência", "VOLUME_5MOD"], na_position="last"),
-              ["REVENDA", "MONTADORA", "MARCA", "UF", "REGIONAL", "PASSAGENS", "VOLUME_5MOD", "Aderência",
+              ["REVENDA", "GRUPO", "MONTADORA", "MARCA", "UF", "REGIONAL", "PASSAGENS", "VOLUME_5MOD", "Aderência",
                "Δ aderência (p.p.)", "AMPLITUDE", "OS_MOBATO", "OS_DMS", "DATA_ULTIMO_ATENDIMENTO"],
               "l_rank", altura=520,
-              extra={"REVENDA": "Revenda", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
+              extra={"REVENDA": "Revenda", "GRUPO": "Grupo", "MONTADORA": "Montadora", "MARCA": "Marca",
+                     "REGIONAL": "Regional",
                      "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d"),
                      "VOLUME_5MOD": st.column_config.NumberColumn(f"Volume {N_MOD} módulos", format="%d"),
                      "Aderência": COL_PCT_BARRA,
@@ -766,8 +809,11 @@ with aba_alert:
     # passagens "descobertas": quantas passagens deixaram de ter os módulos — prioriza as revendas maiores
     base_a["Passagens descobertas"] = (base_a["PASSAGENS"] * (1 - base_a["Aderência"].clip(upper=100) / 100)).round()
     base_a["Variação"] = (base_a["VOLUME_5MOD"] / base_a["VOLUME_5MOD_ANT"] - 1) * 100
-    cols_a = ["REVENDA", "MONTADORA", "MARCA", "UF", "REGIONAL"]
-    extra_a = {"REVENDA": "Revenda", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
+    cols_a = ["REVENDA", "GRUPO", "MONTADORA", "MARCA", "UF", "REGIONAL"]
+    base_a["Registros ÷ (passagens × módulos)"] = (base_a["VOLUME_5MOD"] / (base_a["PASSAGENS"] * N_MOD) * 100
+                                                    ).where(base_a["PASSAGENS"] > 0)
+    extra_a = {"REVENDA": "Revenda", "GRUPO": "Grupo", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
+               "Registros ÷ (passagens × módulos)": st.column_config.NumberColumn(format="%.0f%%"),
                "VOLUME_5MOD_ANT": st.column_config.NumberColumn(f"Volume {rotulo(m0, parciais) if m0 else ''}", format="%d"),
                "VOLUME_5MOD": st.column_config.NumberColumn(f"Volume {rotulo(m1, parciais)}", format="%d"),
                "Variação": st.column_config.NumberColumn(format="%+.0f%%"),
@@ -794,6 +840,10 @@ with aba_alert:
             cols_a + ["DATA_ULTIMO_ATENDIMENTO", "DIAS_SEM_USO"]),
         "Ativas que nunca usaram": (
             rev[(rev["ATIVA"] == "Sim") & rev["DATA_PRIMEIRO_ATENDIMENTO"].isna()], cols_a),
+        "Registros acima das passagens: conferir a carga do DMS (homologadas)": (
+            base_a[base_a["HOMOLOGADA"] & (base_a["PASSAGENS"] > 0) & (base_a["VOLUME_5MOD"] > base_a["PASSAGENS"] * N_MOD)]
+            .sort_values("Registros ÷ (passagens × módulos)", ascending=False),
+            cols_a + ["PASSAGENS", "VOLUME_5MOD", "Registros ÷ (passagens × módulos)", "Aderência"]),
     }
     kpis([dict(t=t, v=num(len(df)), c=ALERTA if i < 2 else AZUL_ESCURO)
           for i, (t, (df, _)) in enumerate(list(alertas.items())[:5])])
@@ -803,7 +853,7 @@ with aba_alert:
 
 # ---------- Revendas ----------
 with aba_lista:
-    tab = rk[["REVENDA", "MONTADORA", "MARCA", "CIDADE", "UF", "REGIONAL", "GESTOR", "ATIVA", "PASSAGENS",
+    tab = rk[["REVENDA", "GRUPO", "MONTADORA", "MARCA", "CIDADE", "UF", "REGIAO", "REGIONAL", "GESTOR", "ATIVA", "PASSAGENS",
               "VOLUME_5MOD", "Aderência", "AMPLITUDE", "OS_MOBATO", "OS_DMS", "DATA_PRIMEIRO_ATENDIMENTO",
               "DATA_ULTIMO_ATENDIMENTO", "DIAS_SEM_USO", "CHAVE"]]
     with card("lista", f"Revendas do filtro em {rotulo(mes_ref, parciais)}", f"{num(len(tab))} revendas"):
