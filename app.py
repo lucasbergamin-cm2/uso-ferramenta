@@ -303,6 +303,25 @@ def resumo_grupo(g: pd.DataFrame) -> pd.Series:
     })
 
 
+def por_grupo(df: pd.DataFrame, chaves, func) -> pd.Series:
+    """func(grupo) para cada grupo, sempre como Series. groupby().apply muda de formato quando o filtro deixa
+    o DataFrame vazio (ex.: uma revenda de marca não homologada), o que quebrava os gráficos."""
+    nomes = chaves if isinstance(chaves, list) else [chaves]
+    if df.empty:
+        return pd.Series(dtype=float, index=pd.MultiIndex.from_arrays([[]] * len(nomes), names=nomes)
+                         if len(nomes) > 1 else pd.Index([], name=nomes[0]))
+    s = pd.Series({k: func(g) for k, g in df.groupby(chaves)}, dtype=float)
+    return s.rename_axis(nomes)
+
+
+def resumo_por(df: pd.DataFrame, chave: str) -> pd.DataFrame:
+    """resumo_grupo por grupo; DataFrame vazio com as mesmas colunas quando não há linhas."""
+    linhas = {k: resumo_grupo(g) for k, g in df.groupby(chave)}
+    if not linhas:
+        return pd.DataFrame(columns=resumo_grupo(df).index).rename_axis(chave)
+    return pd.DataFrame(linhas).T.rename_axis(chave)
+
+
 def aderencia_revenda(df: pd.DataFrame) -> pd.Series:
     a = df["VOL_ADER"] / (df["PASSAGENS"] * N_MOD) * 100
     return a.where(df["HOMOLOGADA"] & (df["PASSAGENS"] > 0))
@@ -544,7 +563,7 @@ with aba_geral:
                "registros acima disso não entram, então a aderência nunca passa de 100% (ver alerta "
                "\"Registros acima das passagens\").")
 
-    evol = rm_per.groupby("MES").apply(resumo_grupo, include_groups=False).reindex(periodo)
+    evol = resumo_por(rm_per, "MES").reindex(periodo)
     rot = [rotulo(m, parciais) for m in periodo]
     e, d = st.columns(2, gap="medium")
     with e, card("g_ader", "Aderência por mês", f"Homologadas. Linha tracejada: meta de {META_ADERENCIA:.0%}"):
@@ -574,8 +593,8 @@ with aba_geral:
 
 # ---------- Montadoras e regionais ----------
 def tabela_grupo(col: str, chave_t: str) -> None:
-    atual = ref.groupby(col).apply(resumo_grupo, include_groups=False)
-    anterior = ant.groupby(col).apply(resumo_grupo, include_groups=False) if mes_ant else None
+    atual = resumo_por(ref, col)
+    anterior = resumo_por(ant, col) if mes_ant else None
     if anterior is not None:
         atual["Δ aderência (p.p.)"] = atual["Aderência"] - anterior["Aderência"].reindex(atual.index)
     st.dataframe(atual.sort_values("Revendas", ascending=False).reset_index(), hide_index=True, key=chave_t,
@@ -592,7 +611,7 @@ with aba_mont:
     hom = ref[ref["HOMOLOGADA"]]
     with card("m_bar", f"Aderência por montadora homologada em {rotulo(mes_ref, parciais)}",
               f"Linha tracejada: meta de {META_ADERENCIA:.0%}"):
-        por_m = hom.groupby("MONTADORA").apply(aderencia, include_groups=False).mul(100).dropna().sort_values()
+        por_m = por_grupo(hom, "MONTADORA", aderencia).mul(100).dropna().sort_values()
         if por_m.empty:
             st.info("Nenhuma revenda homologada com passagens no mês.")
         else:
@@ -626,14 +645,17 @@ with aba_mont:
     with card("m_tab", "Por montadora", "Mês de referência; Δ comparado ao mês anterior"):
         tabela_grupo("MONTADORA", "t_mont")
     with card("m_evol", "Aderência por montadora ao longo do período", "Homologadas"):
-        ev = (rm_per[rm_per["HOMOLOGADA"]].groupby(["MONTADORA", "MES"]).apply(aderencia, include_groups=False)
-              .mul(100).unstack("MONTADORA").reindex(periodo))
-        fig = go.Figure()
-        for i, mont in enumerate(ev.columns):
-            fig.add_scatter(x=rot, y=ev[mont], name=mont, mode="lines+markers",
-                            line=dict(width=2.5, color=[AZUL, LIMA_ESCURO, CIANO, ALERTA, AZUL_ESCURO, "#9DB4BF",
-                                                        "#E0A100"][i % 7]))
-        grafico(estilo(fig, 340, legenda=True, y_titulo="%"), "g_mont_evol")
+        ev = por_grupo(rm_per[rm_per["HOMOLOGADA"]], ["MONTADORA", "MES"], aderencia).mul(100)
+        ev = ev.unstack("MONTADORA").reindex(periodo) if not ev.empty else pd.DataFrame(index=periodo)
+        if ev.empty or ev.columns.empty:
+            st.info("Nenhuma revenda homologada no filtro.")
+        else:
+            fig = go.Figure()
+            for i, mont in enumerate(ev.columns):
+                fig.add_scatter(x=rot, y=ev[mont], name=mont, mode="lines+markers",
+                                line=dict(width=2.5, color=[AZUL, LIMA_ESCURO, CIANO, ALERTA, AZUL_ESCURO, "#9DB4BF",
+                                                            "#E0A100"][i % 7]))
+            grafico(estilo(fig, 340, legenda=True, y_titulo="%"), "g_mont_evol")
     with card("r_tab", "Por regional", "Regional da carteira da revenda (UF e cidade)"):
         tabela_grupo("REGIONAL", "t_reg")
     with card("rg_tab", "Por região", "Região do país pela UF da revenda"):
