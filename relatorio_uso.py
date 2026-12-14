@@ -138,6 +138,8 @@ def resumo(rm: pd.DataFrame, n_revendas: int, n_mod: int) -> dict:
         "registros": rm["VOLUME_TOTAL"].sum(),
         "mod_passagem": _razao(h["VOL_ADER"].sum(), h["PASSAGENS"].sum()),
         "os_mobato_dms": _razao(rm["OS_MOBATO"].sum(), rm["OS_DMS"].sum()),
+        "os_mobato": rm["OS_MOBATO"].sum(),
+        "os_dms": rm["OS_DMS"].sum(),
     }
 
 
@@ -194,18 +196,20 @@ def grafico_aderencia(rm: pd.DataFrame, periodo: list, parciais: set, n_mod: int
 
 
 def grafico_passagens(rm: pd.DataFrame, periodo: list, parciais: set) -> io.BytesIO:
-    g = rm.groupby("MES")[["PASSAGENS", "OS_MOBATO"]].sum().reindex(periodo).fillna(0)
-    x, w = np.arange(len(periodo)), 0.4
+    g = rm.groupby("MES")[["PASSAGENS", "OS_DMS", "OS_MOBATO"]].sum().reindex(periodo).fillna(0)
+    x, w = np.arange(len(periodo)), 0.28
     fig, ax = _base_ax()
-    _rotular_barras(ax, ax.bar(x - w / 2, g["PASSAGENS"], w, color=CINZA_BARRA, label="Passagens no DMS"),
-                    tamanho=6 if len(periodo) > 12 else 7)
-    _rotular_barras(ax, ax.bar(x + w / 2, g["OS_MOBATO"], w, color=AZUL, label="OS abertas via Mobato"),
-                    tamanho=6 if len(periodo) > 12 else 7)
+    for desloc, col, cor, nome in ((-w, "PASSAGENS", CINZA_BARRA, "Passagens no DMS"),
+                                   (0, "OS_DMS", "#7FB8C7", "OS abertas no DMS"),
+                                   (w, "OS_MOBATO", AZUL, "OS abertas via Mobato")):
+        barras = ax.bar(x + desloc, g[col], w, color=cor, label=nome)
+        if col != "PASSAGENS":  # passagens e OS do DMS têm alturas parecidas: rótulo só nas OS, para não encavalar
+            _rotular_barras(ax, barras, tamanho=6)
     ax.set_xticks(x, [_mes(m, parciais) for m in periodo])
     ax.margins(y=0.15)
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _num(v)))
     ax.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.12 if len(periodo) <= 12 else -0.25),
-              ncols=2, fontsize=8)
+              ncols=3, fontsize=8)
     _girar_se_preciso(ax, len(periodo))
     return _png(fig)
 
@@ -474,7 +478,7 @@ def gerar_pdf(rm: pd.DataFrame, rm_ant: pd.DataFrame | None, uso: pd.DataFrame, 
         ("Passagens no DMS", _num(r["passagens"]), _delta_qtd(r["passagens"], a.get("passagens")), AZUL_ESCURO),
         ("Registros na ferramenta", _num(r["registros"]), _delta_qtd(r["registros"], a.get("registros")), AZUL),
         ("OS via Mobato ÷ OS do DMS", _pct(r["os_mobato_dms"]),
-         _delta_pp(r["os_mobato_dms"], a.get("os_mobato_dms")), LIMA_ESCURO),
+         f"{_num(r['os_mobato'])} de {_num(r['os_dms'])} OS abertas no DMS", LIMA_ESCURO),
     ])
 
     # ---------- Gráficos ----------
@@ -488,8 +492,8 @@ def gerar_pdf(rm: pd.DataFrame, rm_ant: pd.DataFrame | None, uso: pd.DataFrame, 
         pdf.secao("Uso de cada módulo por mês", "Percentual das passagens de cada mês em que o módulo foi usado."
                   + nota_parcial, altura_minima=60)
         pdf.imagem(grafico_calor(modulos_por_mes(uso, rm, mod_ader, periodo), parciais))
-    pdf.secao("Passagens e OS via Mobato por mês", "Veículos que passaram pela oficina (DMS) e OS abertas "
-              "pela ferramenta." + nota_parcial, altura_minima=78)
+    pdf.secao("Passagens e OS por mês", "Veículos que passaram pela oficina (passagens), OS abertas no DMS e, "
+              "dessas, quantas foram abertas pela ferramenta." + nota_parcial, altura_minima=78)
     pdf.imagem(grafico_passagens(rm, periodo, parciais))
 
     # ---------- Revendas ----------
@@ -503,15 +507,16 @@ def gerar_pdf(rm: pd.DataFrame, rm_ant: pd.DataFrame | None, uso: pd.DataFrame, 
         if revendas_top:
             t = t.head(revendas_top)
         tab = pd.DataFrame({
-            "Revenda": t["REVENDA"], "Cidade/UF": t["CIDADE"].str.title() + "/" + t["UF"], "Marca": t["MARCA"],
+            "Revenda": t["REVENDA"], "UF": t["UF"], "Marca": t["MARCA"],
             "Passagens": t["PASSAGENS"].map(_num), "Aderência": t["ader"].map(_pct),
-            "Mód./passagem": t["modp"].map(_dec),
-            "OS Mobato ÷ DMS": [_pct(_razao(m, d)) for m, d in zip(t["OS_MOBATO"], t["OS_DMS"])],
+            "Mód./pass.": t["modp"].map(_dec),
+            "OS DMS": t["OS_DMS"].map(_num), "OS Mobato": t["OS_MOBATO"].map(_num),
+            "Mobato ÷ DMS": [_pct(_razao(m, d)) for m, d in zip(t["OS_MOBATO"], t["OS_DMS"])],
         })
         sub = (f"As {revendas_top} revendas com mais passagens no período." if revendas_top
                else f"{_num(len(tab))} revendas, das que têm mais passagens para as que têm menos.")
         pdf.secao("Revendas", sub + " Marcas sem aderência calculada aparecem com \"—\".", altura_minima=60)
-        pdf.tabela(tab, [41, 30, 20, 19, 18, 27, 31], ["L", "L", "L", "R", "R", "R", "R"])
+        pdf.tabela(tab, [43, 9, 20, 18, 17, 19, 16, 19, 25], ["L", "L", "L", "R", "R", "R", "R", "R", "R"])
 
         if tem_hom:
             mapa = mapa_modulos(uso, rm, mod_ader)
@@ -572,7 +577,8 @@ def gerar_pdf(rm: pd.DataFrame, rm_ant: pd.DataFrame | None, uso: pd.DataFrame, 
         f"(um checklist, um orçamento, uma entrega), e no máximo uma vez por passagem. Aderência = soma dos "
         f"{n_mod} módulos ({', '.join(mod_ader)}) dividida por passagens × {n_mod}, por isso vai de 0% a 100%. "
         "A aderência é calculada só para as marcas homologadas. "
-        "Registros na ferramenta = total de checklists, orçamentos e execuções. "
+        "Registros na ferramenta = total de checklists, orçamentos e execuções. OS DMS = OS abertas no sistema "
+        "da revenda; OS Mobato = quantas delas foram abertas pela ferramenta. "
         "Os percentuais do período ponderam cada revenda pelo número de passagens. "
         "Mês marcado com * ainda está em andamento."
     ))
