@@ -441,15 +441,20 @@ def barras(x, y, cor=AZUL, horizontal=False, fmt="%{y:,.0f}", y_titulo=None, alt
     return fig
 
 
-def calor_fig(tab: pd.DataFrame, x: list, altura: int | None = None) -> go.Figure:
-    """Heatmap em % (0 a 100), branco até o azul, com o valor escrito na célula."""
+def calor_fig(tab: pd.DataFrame, x: list, altura: int | None = None, qtd: pd.DataFrame | None = None) -> go.Figure:
+    """Heatmap em % (0 a 100), branco até o azul. Com qtd, a célula mostra o % e, embaixo, a quantidade."""
     z = tab.values.astype(float)
+    q = qtd.reindex(index=tab.index, columns=tab.columns).values if qtd is not None else np.full(z.shape, np.nan)
+    texto = [[("" if np.isnan(v) else f"{v:.0f}%" + ("" if np.isnan(n) else f"<br>{num(n)}"))
+              for v, n in zip(lz, lq)] for lz, lq in zip(z, q)]
     fig = go.Figure(go.Heatmap(
         z=z, x=x, y=list(tab.index), zmin=0, zmax=100, colorscale=[[0, "#F4F7F9"], [1, AZUL]], showscale=False,
-        text=[[("" if np.isnan(v) else f"{v:.0f}%") for v in linha] for linha in z], texttemplate="%{text}",
-        hovertemplate="%{y} · %{x}: %{z:.1f}%<extra></extra>", xgap=2, ygap=2))
+        text=texto, texttemplate="%{text}", customdata=q, xgap=2, ygap=2,
+        hovertemplate="%{y} · %{x}: %{z:.1f}% das passagens · %{customdata:,.0f} atendimentos<extra></extra>"))
+    fig = estilo(fig, altura or 60 + 42 * len(tab))
     fig.update_yaxes(autorange="reversed")
-    return estilo(fig, altura or 60 + 42 * len(tab))
+    fig.update_layout(margin=dict(l=8 + 7 * max(len(str(i)) for i in tab.index)))  # nome do módulo inteiro
+    return fig
 
 
 def grafico(fig: go.Figure, chave: str) -> None:
@@ -590,14 +595,16 @@ with aba_geral:
         grafico(barras(rot, evol["Com uso"].values, cor=CIANO, contorno=AZUL, y_titulo="Revendas"), "g_usando")
 
     with card("g_calor", "Uso de cada módulo por mês",
-              "% das passagens em que o módulo foi usado (um por atendimento), homologadas. * = mês parcial"):
+              "Em cima: % das passagens em que o módulo foi usado. Embaixo: atendimentos com o módulo. "
+              "Homologadas. * = mês parcial"):
         uso_ader = D["uso"][D["uso"]["CHAVE"].isin(rev["CHAVE"]) & D["uso"]["MES"].isin(periodo)
                             & D["uso"]["MODULO"].isin(D["mod_ader"])]
         calor = relatorio_uso.modulos_por_mes(uso_ader, rm_per, D["mod_ader"], periodo)
         if calor.isna().all().all():
             st.info("Nenhuma revenda homologada com passagens no período.")
         else:
-            grafico(calor_fig(calor, rot), "g_calor")
+            qtd_calor = relatorio_uso.modulos_por_mes(uso_ader, rm_per, D["mod_ader"], periodo, quantidade=True)
+            grafico(calor_fig(calor, rot, altura=80 + 56 * len(calor), qtd=qtd_calor), "g_calor")
 
     with card("g_mod", "Volume por módulo e mês", "Atendimentos com o módulo no mês. * = mês parcial"):
         todos_mod = st.toggle("Incluir módulos fora da aderência", value=False, key="tg_mod")
@@ -719,10 +726,12 @@ with aba_rev:
         rm_rev = rm[rm["CHAVE"] == escolha]
         if info["HOMOLOGADA"] and rm_rev["PASSAGENS"].sum() > 0:
             with e, card("rv_heat", "Uso de cada módulo por mês",
-                         "% das passagens do mês em que o módulo foi usado (um por atendimento)"):
+                         "% das passagens do mês com o módulo e, embaixo, quantos atendimentos"):
                 u_rev = D["uso"][(D["uso"]["CHAVE"] == escolha) & D["uso"]["MODULO"].isin(D["mod_ader"])]
                 calor_rev = relatorio_uso.modulos_por_mes(u_rev, rm_rev, D["mod_ader"], lista_meses)
-                grafico(calor_fig(calor_rev, [rotulo(m, parciais) for m in lista_meses], altura=330), "g_heat")
+                qtd_rev = relatorio_uso.modulos_por_mes(u_rev, rm_rev, D["mod_ader"], lista_meses, quantidade=True)
+                grafico(calor_fig(calor_rev, [rotulo(m, parciais) for m in lista_meses], altura=360, qtd=qtd_rev),
+                        "g_heat")
         else:
             with e, card("rv_heat", "Uso por módulo e mês", "Atendimentos com o módulo; marca sem aderência calculada"):
                 u = D["uso"][D["uso"]["CHAVE"] == escolha].pivot_table(index="MODULO", columns="MES", values="QTD",
@@ -764,8 +773,8 @@ with aba_rev:
                      "DATA_ULTIMO_ATENDIMENTO": st.column_config.DateColumn("Último atendimento", format="DD/MM/YYYY")})
 
     with card("rv_mapa", f"Mapa de uso por módulo em {rotulo(mes_ref, parciais)}",
-              "% das passagens em que cada módulo foi usado (um por atendimento); quanto mais escuro, maior o uso. "
-              "Só marcas homologadas com passagem no mês. Também sai no relatório PDF"):
+              "Atendimentos com cada módulo e, entre parênteses, o % das passagens (um por atendimento); "
+              "a cor segue o %. Só marcas homologadas com passagem no mês. Também sai no relatório PDF"):
         u_ref = D["uso"][(D["uso"]["MES"] == mes_ref) & D["uso"]["CHAVE"].isin(rev["CHAVE"])
                          & D["uso"]["MODULO"].isin(D["mod_ader"])]
         mapa = relatorio_uso.mapa_modulos(u_ref, ref, D["mod_ader"])
@@ -775,12 +784,16 @@ with aba_rev:
             info_rev = rev.set_index("CHAVE")[["REVENDA", "MARCA", "UF"]]
             mapa = (info_rev.join(mapa, how="inner").sort_values("PASSAGENS", ascending=False)
                     .rename(columns={"REVENDA": "Revenda", "MARCA": "Marca", "PASSAGENS": "Passagens"}))
-            mapa = mapa[["Revenda", "Marca", "UF", "Passagens"] + D["mod_ader"] + ["Aderência"]].reset_index(drop=True)
-            cols_pct = D["mod_ader"] + ["Aderência"]
-            estilo_mapa = (mapa.style
-                           .background_gradient(cmap=MAPA_CORES, vmin=0, vmax=100, subset=cols_pct)
-                           .format("{:.0f}%", subset=cols_pct, na_rep="—")
-                           .format(num, subset=["Passagens"]))
+            mapa = mapa.reset_index(drop=True)
+            # Célula: "quantidade (%)"; a cor vem do % (gmap), não do texto
+            exibe = mapa[["Revenda", "Marca", "UF", "Passagens"]].copy()
+            for m in D["mod_ader"]:
+                exibe[m] = [f"{num(q)} ({p:.0f}%)" for q, p in zip(mapa[f"QTD {m}"], mapa[m])]
+            exibe["Aderência"] = mapa["Aderência"]
+            estilo_mapa = exibe.style.format(num, subset=["Passagens"]).format("{:.0f}%", subset=["Aderência"])
+            for c in D["mod_ader"] + ["Aderência"]:
+                estilo_mapa = estilo_mapa.background_gradient(cmap=MAPA_CORES, vmin=0, vmax=100, subset=[c],
+                                                              gmap=mapa[c].to_numpy())
             st.dataframe(estilo_mapa, hide_index=True, key="t_mapa", height=min(560, 38 + 35 * len(mapa)))
 
 # ---------- Orçamento complementar ----------
