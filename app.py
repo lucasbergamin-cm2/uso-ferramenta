@@ -1,5 +1,6 @@
 """Painel de uso da ferramenta: SQL Server -> pipeline_uso.py -> Google Sheets "Base de uso - Mobato" -> Streamlit."""
 import html
+import json
 from pathlib import Path
 
 import gspread
@@ -145,6 +146,12 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 # Logo no topo da barra lateral (também aparece na tela de login). Se o arquivo não existir, segue sem logo.
 LOGO = Path(__file__).parent / "assets" / "logo_mobato.png"
+MAPA_UF = Path(__file__).parent / "assets" / "br_uf.geojson"  # contorno dos estados (simplificado, ~130 KB)
+
+
+@st.cache_data
+def geo_uf() -> dict | None:
+    return json.loads(MAPA_UF.read_text(encoding="utf-8")) if MAPA_UF.exists() else None
 if LOGO.exists():
     st.logo(str(LOGO), size="large")
 
@@ -457,6 +464,44 @@ def calor_fig(tab: pd.DataFrame, x: list, altura: int | None = None, qtd: pd.Dat
     return fig
 
 
+def mapa_uf_fig(geo: dict, valores: pd.Series, escala: list, hover: dict) -> tuple[go.Figure, list]:
+    """Mapa do Brasil por UF desenhado como polígonos (sem mapa-base externo, funciona em qualquer rede).
+
+    valores: % por UF (0 a 100; NaN = cinza). escala: colorscale do plotly. hover: texto por UF.
+    Devolve também a UF de cada traço, para saber em qual estado o usuário clicou.
+    """
+    from plotly.colors import sample_colorscale
+    fig = go.Figure()
+    for f in geo["features"]:
+        uf, v = f["id"], valores.get(f["id"], np.nan)
+        cor = "#E3E8EB" if pd.isna(v) else sample_colorscale(escala, [min(max(v, 0), 100) / 100])[0]
+        g = f["geometry"]
+        poligonos = g["coordinates"] if g["type"] == "MultiPolygon" else [g["coordinates"]]
+        for k, poli in enumerate(poligonos):
+            anel = poli[0]  # contorno externo
+            fig.add_scatter(x=[c[0] for c in anel], y=[c[1] for c in anel], fill="toself", fillcolor=cor,
+                            mode="lines", line=dict(color="white", width=1), hoveron="fills", name=uf,
+                            text=hover.get(uf, uf), hoverinfo="text", showlegend=False, legendgroup=uf)
+        p = f["properties"]
+        # Sigla + % sobre um marcador quase invisível: é nele que o clique "pega" o estado
+        fig.add_scatter(x=[p["lon"]], y=[p["lat"]], mode="markers+text", showlegend=False, customdata=[uf],
+                        marker=dict(size=26, color="rgba(255,255,255,0.01)"), text=[uf + ("" if pd.isna(v) else f"<br>{v:.0f}%")],
+                        textfont=dict(size=10, color=TINTA), hovertext=hover.get(uf, uf), hoverinfo="text")
+    # barra de cores (traço invisível só para a legenda)
+    fig.add_scatter(x=[None], y=[None], mode="markers", showlegend=False, hoverinfo="skip", marker=dict(
+        colorscale=escala, cmin=0, cmax=100, color=[0], showscale=True,
+        colorbar=dict(title=dict(text="Aderência"), ticksuffix="%", len=0.6, thickness=12)))
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False, scaleanchor="x", scaleratio=1)
+    fig.update_layout(height=560, margin=dict(l=0, r=0, t=0, b=0), plot_bgcolor="rgba(0,0,0,0)",
+                      paper_bgcolor="rgba(0,0,0,0)", hoverlabel=dict(bgcolor="white"),
+                      font=dict(family="Source Sans Pro, sans-serif"), clickmode="event+select", dragmode=False)
+    curva_uf = []
+    for tr in fig.data:
+        curva_uf.append(tr.customdata[0] if tr.customdata is not None else tr.name)
+    return fig, curva_uf
+
+
 def grafico(fig: go.Figure, chave: str) -> None:
     st.plotly_chart(fig, key=chave, config={"displayModeBar": False})
 
@@ -514,7 +559,15 @@ with st.sidebar:
     so_ativas = st.toggle("Só revendas ativas", value=True)
 
     def multi(rotulo_f: str, coluna: str, base: pd.DataFrame) -> list:
-        return st.multiselect(rotulo_f, sorted(base[coluna].dropna().unique()), placeholder="Todas")
+        opcoes = sorted(base[coluna].dropna().unique())
+        chave = f"f_{coluna}"
+        if chave in st.session_state:  # descarta o que não existe mais depois de mudar outro filtro
+            st.session_state[chave] = [v for v in st.session_state[chave] if v in opcoes]
+        return st.multiselect(rotulo_f, opcoes, placeholder="Todas", key=chave)
+
+    # Clique no mapa de estados: aplica a UF aqui, antes de o filtro ser desenhado
+    if "uf_do_mapa" in st.session_state:
+        st.session_state["f_UF"] = [st.session_state.pop("uf_do_mapa")]
 
     # Cada filtro só oferece as opções que sobram depois dos anteriores
     base_f = rev_todas[rev_todas["ATIVA"] == "Sim"] if so_ativas else rev_todas
@@ -685,6 +738,80 @@ with aba_mont:
                                 line=dict(width=2.5, color=[AZUL, LIMA_ESCURO, CIANO, ALERTA, AZUL_ESCURO, "#9DB4BF",
                                                             "#E0A100"][i % 7]))
             grafico(estilo(fig, 340, legenda=True, y_titulo="%"), "g_mont_evol")
+    with card("m_mapa", f"Adoção por estado em {rotulo(mes_ref, parciais)}",
+              f"Cor = aderência das revendas homologadas do estado: vermelho abaixo da meta de {META_ADERENCIA:.0%}, "
+              "azul acima. Cinza = nenhuma revenda homologada com passagem no mês"):
+        geo = geo_uf()
+        if geo is None:
+            st.info("O arquivo do mapa (assets/br_uf.geojson) não está no repositório.")
+        else:
+            hom_uf = ref[ref["HOMOLOGADA"] & (ref["PASSAGENS"] > 0)]
+            por_uf = hom_uf.groupby("UF").agg(revendas=("CHAVE", "nunique"), passagens=("PASSAGENS", "sum"),
+                                              vol=("VOL_ADER", "sum"))
+            por_uf["ader"] = por_uf["vol"] / (por_uf["passagens"] * N_MOD) * 100
+            # Oportunidade: usos de módulo que faltaram para 100% (passagens × módulos − usos)
+            por_uf["faltando"] = por_uf["passagens"] * N_MOD - por_uf["vol"]
+            props = {f["id"]: f["properties"] for f in geo["features"]}
+            ufs = list(props)
+            todas = pd.DataFrame(index=ufs).join(por_uf)
+            escala = [[0, ALERTA], [META_ADERENCIA * 0.6, "#F1948A"], [META_ADERENCIA, "#F4F7F9"], [1, AZUL]]
+            fig, curva_uf = mapa_uf_fig(geo, todas["ader"], escala, hover={
+                u: (f"<b>{props[u]['nome']}</b> · aderência {todas.at[u, 'ader']:.0f}%<br>"
+                    f"{num(todas.at[u, 'revendas'])} revendas · {num(todas.at[u, 'passagens'])} passagens<br>"
+                    f"{num(todas.at[u, 'faltando'])} usos de módulo faltando")
+                if pd.notna(todas.at[u, "ader"]) else f"<b>{props[u]['nome']}</b>: sem revenda homologada com passagem"
+                for u in ufs})
+            e, d = st.columns([11, 9], gap="medium")
+            with e:
+                # A chave muda a cada clique aplicado: assim a seleção do gráfico zera e não reaplica o filtro sozinha
+                versao = st.session_state.get("mapa_versao", 0)
+                evento = st.plotly_chart(fig, key=f"g_mapa_uf_{versao}", on_select="rerun", selection_mode="points",
+                                         config={"displayModeBar": False})
+                pontos = evento.get("selection", {}).get("points", []) if evento else []
+                if pontos:
+                    pt = pontos[0]
+                    dado = pt.get("customdata")
+                    uf_clicada = dado[0] if isinstance(dado, list) and dado else dado
+                    if not uf_clicada and pt.get("curve_number") is not None and pt["curve_number"] < len(curva_uf):
+                        uf_clicada = curva_uf[pt["curve_number"]]
+                    if uf_clicada in por_uf.index and selecoes.get("UF") != [uf_clicada]:
+                        st.session_state["uf_do_mapa"] = uf_clicada
+                        st.session_state["mapa_versao"] = versao + 1
+                        st.rerun()
+                if selecoes.get("UF"):
+                    st.caption(f"Filtrando por: {', '.join(selecoes['UF'])}. Para voltar, clique em "
+                               "\"Ver todos os estados\" ou limpe o filtro UF na barra lateral.")
+                    st.button("Ver todos os estados", key="mapa_limpar", on_click=lambda: st.session_state.update(
+                        {"f_UF": [], "mapa_versao": st.session_state.get("mapa_versao", 0) + 1}))
+                else:
+                    st.caption("Clique na sigla de um estado para filtrar o painel inteiro por ele.")
+            with d:
+                st.markdown("**Onde trabalhar primeiro**")
+                st.caption("Estados com mais usos de módulo faltando para chegar a 100% (passagens × "
+                           f"{N_MOD} módulos − usos). Junta tamanho e aderência: muita passagem com pouco uso fica no topo.")
+                prior = (por_uf.sort_values("faltando", ascending=False)
+                         .assign(UF=lambda t: t.index)
+                         [["UF", "revendas", "passagens", "ader", "faltando"]])
+                st.dataframe(prior, hide_index=True, key="t_mapa_uf", height=min(480, 38 + 35 * len(prior)),
+                             column_config={
+                    "UF": st.column_config.TextColumn("UF", width="small"),
+                    "revendas": st.column_config.NumberColumn("Revendas", format="%d", width="small"),
+                    "passagens": st.column_config.NumberColumn("Passagens", format="%d", width="small"),
+                    "ader": st.column_config.NumberColumn("Aderência", format="%.0f%%", width="small"),
+                    "faltando": st.column_config.NumberColumn("Faltando", format="%d", width="small",
+                                                         help="Usos de módulo que faltaram para 100%")})
+                if len(selecoes.get("UF") or []) == 1:
+                    rv = hom_uf.assign(ader=lambda t: t["VOL_ADER"] / (t["PASSAGENS"] * N_MOD) * 100,
+                                       faltando=lambda t: t["PASSAGENS"] * N_MOD - t["VOL_ADER"])
+                    rv = rv.sort_values("faltando", ascending=False)[["REVENDA", "PASSAGENS", "ader", "faltando"]]
+                    st.markdown(f"**Revendas de {selecoes['UF'][0]}**")
+                    st.dataframe(rv, hide_index=True, key="t_mapa_rev", height=min(420, 38 + 35 * len(rv)),
+                                 column_config={
+                        "REVENDA": st.column_config.TextColumn("Revenda", width="medium"),
+                        "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d", width="small"),
+                        "ader": st.column_config.NumberColumn("Aderência", format="%.0f%%", width="small"),
+                        "faltando": st.column_config.NumberColumn("Faltando", format="%d", width="small")})
+
     with card("r_tab", "Por regional", "Regional da carteira da revenda (UF e cidade)"):
         tabela_grupo("REGIONAL", "t_reg")
     with card("rg_tab", "Por região", "Região do país pela UF da revenda"):
