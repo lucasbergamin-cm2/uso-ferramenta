@@ -35,6 +35,8 @@ MONTADORA_HOMOLOGADA = {
     "CHEVROLET": "GM", "CADILLAC": "GM",
 }
 NAO_HOMOLOGADA = "Não homologada"
+# Revendas só de consulta de números (BI), não são lojas oficiais: nome terminando em "- BI"
+PADRAO_REVENDA_BI = r"[-–]\s*BI\s*$"
 MAPA_CORES = LinearSegmentedColormap.from_list("mobato", ["#F4F7F9", "#078CA9"])  # heatmap: branco até o azul
 REGIAO_POR_UF = {
     **dict.fromkeys(["AC", "AP", "AM", "PA", "RO", "RR", "TO"], "Norte"),
@@ -223,6 +225,15 @@ def preparar(d: dict) -> dict:
     rev["GRUPO"] = rev["GRUPO"].where(rev["GRUPO"] != "", "Grupo " + id_grupo)
     rev["REGIAO"] = rev["UF"].map(REGIAO_POR_UF).fillna("Sem UF")
 
+    # Fora do painel inteiro: revendas de BI (nome termina em "- BI"), que existem só para consulta de números
+    e_bi = (rev["REVENDA"].str.contains(PADRAO_REVENDA_BI, case=False, regex=True)
+            | rev["NOME_FANTASIA"].str.contains(PADRAO_REVENDA_BI, case=False, regex=True))
+    chaves_bi = set(rev.loc[e_bi, "CHAVE"])
+    rev = rev[~e_bi].copy()
+    for nome in ["uso_mensal", "passagens_mensal", "complementar_mensal", "entrega_impecavel_mensal"]:
+        if not d[nome].empty:
+            d[nome] = d[nome][~d[nome]["CHAVE"].astype(str).isin(chaves_bi)].copy()
+
     for nome in ["uso_mensal", "passagens_mensal", "complementar_mensal", "entrega_impecavel_mensal"]:
         df = d[nome]
         if not df.empty:
@@ -260,7 +271,7 @@ def preparar(d: dict) -> dict:
         rm[c] = pd.to_numeric(rm[c], errors="coerce").fillna(0)
     return {"rev": rev, "rm": rm, "uso": uso, "comp": d["complementar_mensal"], "ent": d["entrega_impecavel_mensal"],
             "meses": meses, "parciais": parciais, "mod_ader": modulos_aderencia,
-            "ordem_mod": mods["MODULO"].tolist()}
+            "ordem_mod": mods["MODULO"].tolist(), "n_bi": len(chaves_bi)}
 
 
 # =============================================================================
@@ -557,6 +568,8 @@ with st.sidebar:
                                     value=(lista_meses[max(0, lista_meses.index(completos[-1]) - 11)], completos[-1]),
                                     format_func=lambda m: rotulo(m, parciais))
     so_ativas = st.toggle("Só revendas ativas", value=True)
+    if D["n_bi"]:
+        st.caption(f"{D['n_bi']} revendas de BI (nome terminando em \"- BI\") ficam fora de todo o painel.")
 
     def multi(rotulo_f: str, coluna: str, base: pd.DataFrame) -> list:
         opcoes = sorted(base[coluna].dropna().unique())
