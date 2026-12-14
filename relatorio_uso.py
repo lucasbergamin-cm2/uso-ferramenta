@@ -91,15 +91,23 @@ def _uso_limitado(uso: pd.DataFrame, rm: pd.DataFrame) -> tuple[pd.DataFrame, pd
     """Uso por módulo das homologadas com passagem, cada módulo limitado às passagens da revenda no mês."""
     h = _homologadas(rm)[["CHAVE", "MES", "PASSAGENS"]]
     u = uso.merge(h, on=["CHAVE", "MES"])
+    u["QTD_BRUTO"] = u["QTD"]  # atendimentos com o módulo, sem limite (é a "quantidade de uso")
     u["QTD"] = np.minimum(u["QTD"], u["PASSAGENS"])
     return u, h
 
 
-def modulos_por_mes(uso: pd.DataFrame, rm: pd.DataFrame, mod_ader: list, periodo: list) -> pd.DataFrame:
-    """% das passagens com cada módulo, por mês (linhas = módulos, colunas = meses)."""
+def modulos_por_mes(uso: pd.DataFrame, rm: pd.DataFrame, mod_ader: list, periodo: list,
+                    quantidade: bool = False) -> pd.DataFrame:
+    """% das passagens com cada módulo, por mês (linhas = módulos, colunas = meses).
+
+    quantidade=True devolve, no mesmo formato, os atendimentos com o módulo (sem o limite das passagens).
+    """
     u, h = _uso_limitado(uso, rm)
-    num = (u.pivot_table(index="MODULO", columns="MES", values="QTD", aggfunc="sum")
+    coluna = "QTD_BRUTO" if quantidade else "QTD"
+    num = (u.pivot_table(index="MODULO", columns="MES", values=coluna, aggfunc="sum")
            .reindex(index=mod_ader, columns=periodo).fillna(0))
+    if quantidade:
+        return num
     den = h.groupby("MES")["PASSAGENS"].sum().reindex(periodo)
     return num.div(den.where(den > 0), axis=1) * 100
 
@@ -113,6 +121,10 @@ def mapa_modulos(uso: pd.DataFrame, rm: pd.DataFrame, mod_ader: list) -> pd.Data
     t = num.div(den, axis=0) * 100
     t["Aderência"] = t[mod_ader].mean(axis=1)
     t["PASSAGENS"] = den
+    bruto = (u.pivot_table(index="CHAVE", columns="MODULO", values="QTD_BRUTO", aggfunc="sum")
+             .reindex(index=den.index, columns=mod_ader).fillna(0))
+    for m in mod_ader:
+        t[f"QTD {m}"] = bruto[m]  # atendimentos com o módulo
     return t
 
 
@@ -200,11 +212,10 @@ def grafico_passagens(rm: pd.DataFrame, periodo: list, parciais: set) -> io.Byte
 
 def grafico_modulos(uso: pd.DataFrame, rm: pd.DataFrame, mod_ader: list) -> io.BytesIO:
     """% das passagens em que cada módulo foi usado (no máximo 1 registro por passagem), homologadas."""
-    h = _homologadas(rm)[["CHAVE", "MES", "PASSAGENS"]]
-    u = uso.merge(h, on=["CHAVE", "MES"])
-    u["QTD"] = np.minimum(u["QTD"], u["PASSAGENS"])
+    u, h = _uso_limitado(uso, rm)
     v = (u.groupby("MODULO")["QTD"].sum().reindex(mod_ader).fillna(0) / max(h["PASSAGENS"].sum(), 1) * 100)
-    v = v.iloc[::-1]
+    qtd = u.groupby("MODULO")["QTD_BRUTO"].sum().reindex(mod_ader).fillna(0)
+    v, qtd = v.iloc[::-1], qtd.iloc[::-1]
     fig, ax = plt.subplots(figsize=(7.4, 0.38 * len(v) + 0.5))
     for lado in ("top", "right", "bottom"):
         ax.spines[lado].set_visible(False)
@@ -212,10 +223,11 @@ def grafico_modulos(uso: pd.DataFrame, rm: pd.DataFrame, mod_ader: list) -> io.B
     ax.set_xticks([])
     ax.barh(v.index, [100] * len(v), color="#EDF1F3", height=0.62)
     barras = ax.barh(v.index, v.values, color=AZUL, height=0.62)
-    for b in barras:
-        ax.annotate(f"{b.get_width():.0f}%", (b.get_width(), b.get_y() + b.get_height() / 2), xytext=(3, 0),
-                    textcoords="offset points", va="center", fontsize=8, color=TINTA, fontweight="bold")
-    ax.set_xlim(0, 112)
+    for b, q in zip(barras, qtd.values):
+        ax.annotate(f"{b.get_width():.0f}%  ·  {_num(q)} atendimentos", (b.get_width(), b.get_y() + b.get_height() / 2),
+                    xytext=(3, 0), textcoords="offset points", va="center", fontsize=8, color=TINTA,
+                    fontweight="bold")
+    ax.set_xlim(0, 140)
     return _png(fig)
 
 
@@ -371,8 +383,11 @@ ABREV_MODULO = {"Checklist Recepção": "Recepção", "Orçamento/OS": "Orç./OS
 
 
 def _tabela_calor(pdf: "_PDF", df: pd.DataFrame, larguras: list[float], alinhamentos: list[str],
-                  cols_calor: list[str]) -> None:
-    """Tabela em que as colunas de % têm a célula pintada do branco (0%) ao azul (100%)."""
+                  cols_calor: list[str], qtds: pd.DataFrame | None = None) -> None:
+    """Tabela em que as colunas de % têm a célula pintada do branco (0%) ao azul (100%).
+
+    qtds: mesmas linhas, colunas com os nomes das colunas de %; quando existe, a célula mostra "qtd (pct%)".
+    """
     def cabecalho():
         pdf.set_font("dv", "B", 7.5)
         pdf.set_fill_color(*_rgb(AZUL))
@@ -393,11 +408,15 @@ def _tabela_calor(pdf: "_PDF", df: pd.DataFrame, larguras: list[float], alinhame
                 pdf.set_fill_color(*_cor_calor(v))
                 pdf.set_text_color(*((255, 255, 255) if not pd.isna(v) and v >= 60 else _rgb(TINTA)))
                 texto = "—" if pd.isna(v) else f"{v:.0f}%"
+                if qtds is not None and col in qtds.columns and not pd.isna(v):
+                    texto = f"{_num(qtds.iloc[i][col])} ({v:.0f}%)"
+                pdf.set_font("dv", "", 6.5)
             else:
                 pdf.set_fill_color(*(_rgb(CINZA) if i % 2 else (255, 255, 255)))
                 pdf.set_text_color(*_rgb(TINTA))
                 texto = str(v)
-            pdf.cell(w, 6, pdf._caber(texto, w - 2), fill=True, align=a, border=0)
+                pdf.set_font("dv", "", 7.5)
+            pdf.cell(w, 6, pdf._caber(texto, w - 1), fill=True, align=a, border=0)
         pdf.ln()
 
 
@@ -501,17 +520,19 @@ def gerar_pdf(rm: pd.DataFrame, rm_ant: pd.DataFrame | None, uso: pd.DataFrame, 
             if revendas_top:
                 mapa = mapa.head(revendas_top)
             tab_m = pd.DataFrame({"Revenda": mapa.index.map(nomes), "Passagens": mapa["PASSAGENS"].map(_num)})
+            qtd_m = pd.DataFrame({ABREV_MODULO.get(m, m): mapa[f"QTD {m}"].values for m in mod_ader})
             for m in mod_ader:
                 tab_m[ABREV_MODULO.get(m, m)] = mapa[m].values
             tab_m["Aderência"] = mapa["Aderência"].values
             cols_calor = [ABREV_MODULO.get(m, m) for m in mod_ader] + ["Aderência"]
             largura_mod = (186 - 50 - 18) / len(cols_calor)
             pdf.secao("Mapa de uso por módulo nas revendas", "Percentual das passagens do período em que cada "
-                      "módulo foi usado (um por atendimento). Recepção e Oficina = checklists; Orç./OS = orçamento ou abertura "
+                      "módulo foi usado (um por atendimento); o número antes do % é a quantidade de atendimentos com o módulo. "
+                      "Recepção e Oficina = checklists; Orç./OS = orçamento ou abertura "
                       "de OS. Quanto mais escuro, maior o uso. Só marcas homologadas.",
                       altura_minima=60)
             _tabela_calor(pdf, tab_m.reset_index(drop=True), [50, 18] + [largura_mod] * len(cols_calor),
-                          ["L", "R"] + ["C"] * len(cols_calor), cols_calor)
+                          ["L", "R"] + ["C"] * len(cols_calor), cols_calor, qtds=qtd_m)
 
     # ---------- Orçamento complementar ----------
     if comp is not None and not comp.empty:
