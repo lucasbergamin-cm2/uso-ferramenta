@@ -130,6 +130,9 @@ div[class*="st-key-card_"] {{ background: #fff; border-radius: 12px; padding: 16
 .cal-leg span::before {{ content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px;
                          margin-right: 5px; vertical-align: -1px; background: var(--c); }}
 
+.aviso {{ background: #E8F4F7; border-left: 4px solid {AZUL}; border-radius: 8px; padding: 10px 14px;
+          margin: 2px 0 14px; font-size: 14px; line-height: 1.5; color: {TINTA}; }}
+.aviso b {{ color: {AZUL_ESCURO}; }}
 .login {{ max-width: 460px; margin: 8vh auto 0; background: #fff; border-radius: 14px; padding: 28px;
           box-shadow: {SOMBRA}; border-top: 5px solid {AZUL}; }}
 .login h1 {{ font-size: 26px; margin: 0 0 6px; padding: 0; color: {TINTA}; }}
@@ -568,8 +571,6 @@ with st.sidebar:
                                     value=(lista_meses[max(0, lista_meses.index(completos[-1]) - 11)], completos[-1]),
                                     format_func=lambda m: rotulo(m, parciais))
     so_ativas = st.toggle("Só revendas ativas", value=True)
-    if D["n_bi"]:
-        st.caption(f"{D['n_bi']} revendas de BI (nome terminando em \"- BI\") ficam fora de todo o painel.")
 
     def multi(rotulo_f: str, coluna: str, base: pd.DataFrame) -> list:
         opcoes = sorted(base[coluna].dropna().unique())
@@ -752,8 +753,9 @@ with aba_mont:
                                                             "#E0A100"][i % 7]))
             grafico(estilo(fig, 340, legenda=True, y_titulo="%"), "g_mont_evol")
     with card("m_mapa", f"Adoção por estado em {rotulo(mes_ref, parciais)}",
-              f"Cor = aderência das revendas homologadas do estado: vermelho abaixo da meta de {META_ADERENCIA:.0%}, "
-              "azul acima. Cinza = nenhuma revenda homologada com passagem no mês"):
+              f"Aderência calculada só com as revendas de marcas homologadas que tiveram passagem no mês. "
+              f"Vermelho abaixo da meta de {META_ADERENCIA:.0%}, azul acima. Cinza = estado sem revenda homologada "
+              "com passagem"):
         geo = geo_uf()
         if geo is None:
             st.info("O arquivo do mapa (assets/br_uf.geojson) não está no repositório.")
@@ -762,16 +764,13 @@ with aba_mont:
             por_uf = hom_uf.groupby("UF").agg(revendas=("CHAVE", "nunique"), passagens=("PASSAGENS", "sum"),
                                               vol=("VOL_ADER", "sum"))
             por_uf["ader"] = por_uf["vol"] / (por_uf["passagens"] * N_MOD) * 100
-            # Oportunidade: usos de módulo que faltaram para 100% (passagens × módulos − usos)
-            por_uf["faltando"] = por_uf["passagens"] * N_MOD - por_uf["vol"]
             props = {f["id"]: f["properties"] for f in geo["features"]}
             ufs = list(props)
             todas = pd.DataFrame(index=ufs).join(por_uf)
             escala = [[0, ALERTA], [META_ADERENCIA * 0.6, "#F1948A"], [META_ADERENCIA, "#F4F7F9"], [1, AZUL]]
             fig, curva_uf = mapa_uf_fig(geo, todas["ader"], escala, hover={
                 u: (f"<b>{props[u]['nome']}</b> · aderência {todas.at[u, 'ader']:.0f}%<br>"
-                    f"{num(todas.at[u, 'revendas'])} revendas · {num(todas.at[u, 'passagens'])} passagens<br>"
-                    f"{num(todas.at[u, 'faltando'])} usos de módulo faltando")
+                    f"{num(todas.at[u, 'revendas'])} revendas homologadas · {num(todas.at[u, 'passagens'])} passagens")
                 if pd.notna(todas.at[u, "ader"]) else f"<b>{props[u]['nome']}</b>: sem revenda homologada com passagem"
                 for u in ufs})
             e, d = st.columns([11, 9], gap="medium")
@@ -799,31 +798,26 @@ with aba_mont:
                 else:
                     st.caption("Clique na sigla de um estado para filtrar o painel inteiro por ele.")
             with d:
-                st.markdown("**Onde trabalhar primeiro**")
-                st.caption("Estados com mais usos de módulo faltando para chegar a 100% (passagens × "
-                           f"{N_MOD} módulos − usos). Junta tamanho e aderência: muita passagem com pouco uso fica no topo.")
-                prior = (por_uf.sort_values("faltando", ascending=False)
+                st.markdown("**Aderência por estado**")
+                st.caption("Só revendas de marcas homologadas com passagem no mês. Ordenado pelo número de passagens.")
+                prior = (por_uf.sort_values("passagens", ascending=False)
                          .assign(UF=lambda t: t.index)
-                         [["UF", "revendas", "passagens", "ader", "faltando"]])
+                         [["UF", "revendas", "passagens", "ader"]])
                 st.dataframe(prior, hide_index=True, key="t_mapa_uf", height=min(480, 38 + 35 * len(prior)),
                              column_config={
                     "UF": st.column_config.TextColumn("UF", width="small"),
-                    "revendas": st.column_config.NumberColumn("Revendas", format="%d", width="small"),
+                    "revendas": st.column_config.NumberColumn("Revendas homologadas", format="%d", width="small"),
                     "passagens": st.column_config.NumberColumn("Passagens", format="%d", width="small"),
-                    "ader": st.column_config.NumberColumn("Aderência", format="%.0f%%", width="small"),
-                    "faltando": st.column_config.NumberColumn("Faltando", format="%d", width="small",
-                                                         help="Usos de módulo que faltaram para 100%")})
+                    "ader": st.column_config.NumberColumn("Aderência", format="%.0f%%", width="small")})
                 if len(selecoes.get("UF") or []) == 1:
-                    rv = hom_uf.assign(ader=lambda t: t["VOL_ADER"] / (t["PASSAGENS"] * N_MOD) * 100,
-                                       faltando=lambda t: t["PASSAGENS"] * N_MOD - t["VOL_ADER"])
-                    rv = rv.sort_values("faltando", ascending=False)[["REVENDA", "PASSAGENS", "ader", "faltando"]]
+                    rv = hom_uf.assign(ader=lambda t: t["VOL_ADER"] / (t["PASSAGENS"] * N_MOD) * 100)
+                    rv = rv.sort_values("PASSAGENS", ascending=False)[["REVENDA", "PASSAGENS", "ader"]]
                     st.markdown(f"**Revendas de {selecoes['UF'][0]}**")
                     st.dataframe(rv, hide_index=True, key="t_mapa_rev", height=min(420, 38 + 35 * len(rv)),
                                  column_config={
                         "REVENDA": st.column_config.TextColumn("Revenda", width="medium"),
                         "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d", width="small"),
-                        "ader": st.column_config.NumberColumn("Aderência", format="%.0f%%", width="small"),
-                        "faltando": st.column_config.NumberColumn("Faltando", format="%d", width="small")})
+                        "ader": st.column_config.NumberColumn("Aderência", format="%.0f%%", width="small")})
 
     with card("r_tab", "Por regional", "Regional da carteira da revenda (UF e cidade)"):
         tabela_grupo("REGIONAL", "t_reg")
@@ -1027,8 +1021,12 @@ with aba_alert:
     mc = [m for m in periodo if m not in parciais]
     m1 = mc[-1] if mc else mes_ref
     m0 = lista_meses[lista_meses.index(m1) - 1] if lista_meses.index(m1) > 0 else None
-    st.caption(f"Comparação entre meses completos: {rotulo(m0, parciais) if m0 else '—'} → {rotulo(m1, parciais)}. "
-               f"Inatividade e \"nunca usou\" consideram a situação de hoje.")
+    st.markdown(
+        f"<div class='aviso'><b>Comparação entre meses completos: {rotulo(m0, parciais) if m0 else '—'} → "
+        f"{rotulo(m1, parciais)}.</b> Inatividade e \"nunca usou\" consideram a situação de hoje.<br>"
+        f"<b>Volume</b> = atendimentos com cada um dos {N_MOD} módulos da aderência no mês "
+        f"({', '.join(D['mod_ader'])}). Cada módulo conta uma vez por atendimento: um atendimento com checklist "
+        f"e abertura de O.S. soma 2.</div>", unsafe_allow_html=True)
     atual = rm[rm["MES"] == m1].set_index("CHAVE")
     antes = rm[rm["MES"] == m0].set_index("CHAVE") if m0 else atual.iloc[0:0]
     base_a = atual.join(antes[["VOLUME_5MOD", "VOLUME_TOTAL"]].add_suffix("_ANT"), how="left").reset_index()
@@ -1041,8 +1039,10 @@ with aba_alert:
                                                     ).where(base_a["PASSAGENS"] > 0)
     extra_a = {"REVENDA": "Revenda", "GRUPO": "Grupo", "MONTADORA": "Montadora", "MARCA": "Marca", "REGIONAL": "Regional",
                "Registros ÷ (passagens × módulos)": st.column_config.NumberColumn(format="%.0f%%"),
-               "VOLUME_5MOD_ANT": st.column_config.NumberColumn(f"Volume {rotulo(m0, parciais) if m0 else ''}", format="%d"),
-               "VOLUME_5MOD": st.column_config.NumberColumn(f"Volume {rotulo(m1, parciais)}", format="%d"),
+               "VOLUME_5MOD_ANT": st.column_config.NumberColumn(f"Volume {rotulo(m0, parciais) if m0 else ''}", format="%d",
+                                                             help="Atendimentos com cada módulo da aderência no mês"),
+               "VOLUME_5MOD": st.column_config.NumberColumn(f"Volume {rotulo(m1, parciais)}", format="%d",
+                                                         help="Atendimentos com cada módulo da aderência no mês"),
                "Variação": st.column_config.NumberColumn(format="%+.0f%%"),
                "Aderência": st.column_config.NumberColumn(format="%.0f%%"),
                "PASSAGENS": st.column_config.NumberColumn("Passagens", format="%d"),
